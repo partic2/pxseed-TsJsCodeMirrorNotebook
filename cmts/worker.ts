@@ -408,7 +408,7 @@ externalLiteralTypeRegistry.set('DefaultSimpleFileSystemPath', {
         try {
             list = await defaultFileSystem.listdir(fsDir);
         } catch (e) {
-            log.warning('DefaultSimpleFileSystemPath listdir failed', fsDir, e);
+            log.warn('DefaultSimpleFileSystemPath listdir failed', fsDir, e);
             return [];
         }
 
@@ -718,7 +718,7 @@ export class TsServerWorker {
             );
             return details?.codeActions?.flatMap(a => a.changes);
         } catch (e) {
-            log.warning('resolveCompletionCodeActions failed', e);
+            log.warn('resolveCompletionCodeActions failed', e);
             return undefined;
         }
     }

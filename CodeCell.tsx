@@ -206,7 +206,7 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                 this.applyCodeActions(codeActions);
             }
         } catch (e) {
-            log.warning('resolveAndApplyAutoImport failed', e);
+            log.warn('resolveAndApplyAutoImport failed', e);
         }
     }
 
@@ -284,13 +284,22 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
 
 
 
-export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'>>> implements CodeCellControl{
+export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'|'collapsed'|'onToggleCollapse'>>> implements CodeCellControl{
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
     onGotoDefinitionOpenView?:(def:TsServerNameDefinition)=>void;
     notebookControl?:TypescriptNotebookControl;
+    collapsed?:boolean;
+    onToggleCollapse?:()=>void;
+    /** 折叠时两行代码对应的最大高度(px)，根据编辑器实际行高测量得到 */
+    protected collapsedMaxHeight?:number;
+    /** cell 最外层容器，用于在列表中定位滚动位置 */
+    protected wrapperDiv=new ReactRefEx<HTMLDivElement>();
     refCodeMirrorInputEditor=new ReactRefEx<NotebookCellTypescriptCodemirrorEditor>();
+    override getContainerDiv(): HTMLDivElement|null {
+        return this.wrapperDiv.current;
+    }
     getCellInput(){
         if(this.refCodeMirrorInputEditor.current==undefined)return '';
         let t1=this.refCodeMirrorInputEditor.current.getCurrentDocumentText();
@@ -319,10 +328,61 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
             key:'Ctrl-Enter',
             run:(t)=>{this.runCode();return true}
         });
+        this.updateCollapsedMaxHeight();
+    }
+    override componentDidUpdate(){
+        this.updateCollapsedMaxHeight();
+    }
+    /** 根据编辑器实际行高计算折叠时显示两行所需的高度 */
+    protected updateCollapsedMaxHeight(){
+        let editor=this.refCodeMirrorInputEditor.current;
+        if(editor==null)return;
+        let view=editor.codemirrorEditorView;
+        if(view==null){
+            requestAnimationFrame(()=>this.updateCollapsedMaxHeight());
+            return;
+        }
+        let lineHeight=0;
+        try{ lineHeight=view.defaultLineHeight; }catch(e){}
+        if(!(lineHeight>0))return;
+        let contentStyle=getComputedStyle(view.contentDOM);
+        let padding=(parseFloat(contentStyle.paddingTop)||0)+(parseFloat(contentStyle.paddingBottom)||0);
+        //加上编辑器容器上下各 1px 的边框，避免恰好两行时也出现滚动条
+        let height=lineHeight*2+padding+2;
+        if(Math.abs((this.collapsedMaxHeight??0)-height)>0.5){
+            this.collapsedMaxHeight=height;
+            this.setState({});
+        }
+    }
+    protected renderActionButton(){
+        let result=[]
+        if(this.customBtns!=undefined){
+            for(let t1 of this.customBtns){
+                result.push(<a href="javascript:;" onClick={()=>t1.cb()} {...{title:t1.title}}>{t1.label}</a>)
+            }
+        }
+        result.push(<a href="javascript:;" onClick={()=>this.onBtnRun()} title={`Run cell(${this.getRunCodeKey()})`}>Run</a>)
+        result.push(<a href="javascript:;" onClick={()=>this.onBtnClearOutputs()} title={`Clear outputs`}>Clr</a>)
+        result.push(<a href="javascript:;" onClick={()=>this.onToggleCollapse?.()} title={`Collapse cell/Expand cell`}>{this.collapsed?'Expand':'Fold'}</a>)
+        result=result.map(v=>[<span>&nbsp;&nbsp;</span>,v,<span>&nbsp;&nbsp;</span>])
+        return result
+    }
+    override jsx(): React.ComponentChild {
+        let content=super.jsx();
+        if(content==null)return content;
+        return <div ref={this.wrapperDiv} style={{position:'relative'}}>
+            {content}
+        </div>;
     }
     renderCellInput(){
+        let collapsed=this.collapsed===true && this.collapsedMaxHeight!=null;
+        let editorStyle:React.CSSProperties={border:'solid 1px grey'};
+        if(collapsed){
+            editorStyle.maxHeight=this.collapsedMaxHeight!+'px';
+            editorStyle.overflowY='auto';
+        }
         return <NotebookCellTypescriptCodemirrorEditor ref={this.refCodeMirrorInputEditor}
-            divStyle={{border:'solid 1px grey'}}
+            divStyle={editorStyle}
             onGotoDefinitionOpenView={(def)=>this.onGotoDefinitionOpenView?.(def)}/>
     }
     async setAsEditTarget(){
@@ -334,11 +394,13 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
     protected remoteNotebookFile=new future<{id:string,uri:string}>();
     protected headCell=new PlainTextCell();
     protected notebookControl?:TypescriptNotebookControl;
+    /** 已折叠的 cell，key 为 cell key，持久化到 jsnotebook.extra[__name__] */
+    protected collapsedCells:Record<string,boolean>={};
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
-    async initialize(){
-        await super.initialize();
+    async _initialize(){
+        await super._initialize();
         let defaultService=await defaultTypescriptLanguageServiec.get();
         let serverSide1=await serverSide.get();
         let nbPath=await serverSide1.newTempLspNotebookFile();
@@ -354,8 +416,8 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
             await t1();
         }
     }
-    async newCell(afterCellKey?: string): Promise<string> {
-        let k=await super.newCell(afterCellKey);
+    async newCell(afterCellKey?: string, newKey?: string): Promise<string> {
+        let k=await super.newCell(afterCellKey, newKey);
         let list=this.getCellList();
         let found=list.findIndex(t1=>t1.key===k);
         assert(found>=0);
@@ -382,6 +444,42 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         await this.initialized.get()
         this.headCell.setText(content+'\n');
     }
+    /** 从 jsnotebook.extra[__name__] 读取折叠状态 */
+    protected async loadCollapsedCells(){
+        if(this.codeContext==undefined)return;
+        try{
+            let {stringResult,err}=await this.codeContext.runCode(
+                `return JSON.stringify((_ENV.jsnotebook&&_ENV.jsnotebook.extra&&_ENV.jsnotebook.extra[${JSON.stringify(__name__)}])||{})`);
+            if(err==null && stringResult!=null){
+                let state=JSON.parse(stringResult);
+                if(state!=null && typeof state==='object'){
+                    this.collapsedCells=state;
+                    this.setState({});
+                }
+            }
+        }catch(e){
+            log.warn('load collapsed cells state failed',e);
+        }
+    }
+    /** 把折叠状态写入 jsnotebook.extra[__name__] */
+    protected async saveCollapsedCells(){
+        if(this.codeContext==undefined)return;
+        try{
+            await this.codeContext.runCode(
+                `if(_ENV.jsnotebook&&_ENV.jsnotebook.extra){_ENV.jsnotebook.extra[${JSON.stringify(__name__)}]=${JSON.stringify(this.collapsedCells)}}`);
+        }catch(e){
+            log.warn('save collapsed cells state failed',e);
+        }
+    }
+    protected async toggleCellCollapsed(cellKey:string){
+        if(this.collapsedCells[cellKey]){
+            delete this.collapsedCells[cellKey];
+        }else{
+            this.collapsedCells[cellKey]=true;
+        }
+        this.setState({});
+        await this.saveCollapsedCells();
+    }
     protected onTypescriptDeclChange=async ()=>{
         if(this.codeContext==undefined)return;
         let decls=await this.codeContext!.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'getNotebookEnvAllTypeDecl'},[]) as Array<{uid:string,decl:string}>;
@@ -392,6 +490,7 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         codeContext.event.addEventListener(path.join(__name__,'../notebookenv')+'.declChange',this.onTypescriptDeclChange);
         await codeContext.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'initNotebookCodeEnv'},[]);
         this.setState({},()=>this.onTypescriptDeclChange());
+        await this.loadCollapsedCells();
     }
     protected async detachCodeContext(codeContext: RunCodeContext): Promise<void> {
         await super.detachCodeContext(codeContext);
@@ -418,16 +517,21 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
             return null;
         }
     }
+    getCellCustomBtns(key:string){
+        return [
+            {label:'New',cb:()=>this.newCell(key)},
+            {label:'Del',cb:()=>this.deleteCell(key)}
+        ];
+    }
     renderCodeCell(v: { ref: ReactRefEx<CodeCellControl>; key: string; }, index: number, cellCssStyle: React.AllCSSProperties): React.JSX.Element {
         if(this.notebookControl==undefined){
             return <div>Connecting to Language server...</div>
         }else{
             return <CodeMirrorCodeCell ref={v.ref} key={v.key} 
                 codeContext={this.codeContext} notebookControl={this.notebookControl}
-                customBtns={[
-                    {label:'New',cb:()=>this.newCell(v.key)},
-                    {label:'Del',cb:()=>this.deleteCell(v.key)}
-                ]}
+                collapsed={this.collapsedCells[v.key]===true}
+                onToggleCollapse={()=>this.toggleCellCollapsed(v.key)}
+                customBtns={this.getCellCustomBtns(v.key)}
                 onClearOutputs={()=>this.clearConsoleOutput(v.key)}
                 onRun={async ()=>{
                     this.onRun?.(v.key);
