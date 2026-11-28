@@ -34,6 +34,10 @@ DynamicPageCSSManager.PutCss('.'+css.inputCell,[
 ]);
 
 
+function escapeRegExpForSearch(text:string){
+    return text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+}
+
 class PlainTextCell{
     text:string='';
     languageServiceDocumentLength=0;
@@ -284,11 +288,13 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
 
 
 
-export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'|'collapsed'|'onToggleCollapse'>>> implements CodeCellControl{
+export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'|'collapsed'|'onToggleCollapse'|'onOpenSearch'>>> implements CodeCellControl{
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
     onGotoDefinitionOpenView?:(def:TsServerNameDefinition)=>void;
+    /** 请求打开 list 级搜索（由 CodeMirrorCellList 提供） */
+    onOpenSearch?:()=>void;
     notebookControl?:TypescriptNotebookControl;
     collapsed?:boolean;
     onToggleCollapse?:()=>void;
@@ -327,6 +333,11 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         editor.addKeybinding({
             key:'Ctrl-Enter',
             run:(t)=>{this.runCode();return true}
+        });
+        // 覆盖 basicSetup 内置搜索面板的 Mod-f，改为触发 list 级搜索
+        editor.addKeybinding({
+            key:'Mod-f',
+            run:()=>{this.onOpenSearch?.();return true}
         });
         this.updateCollapsedMaxHeight();
     }
@@ -396,6 +407,12 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
     protected notebookControl?:TypescriptNotebookControl;
     /** 已折叠的 cell，key 为 cell key，持久化到 jsnotebook.extra[__name__] */
     protected collapsedCells:Record<string,boolean>={};
+    protected refSearchInput=new ReactRefEx<HTMLInputElement>();
+    protected searchVisible=false;
+    protected searchQuery='';
+    protected replaceQuery='';
+    protected searchMatches:Array<{cellIndex:number,from:number,to:number}>=[];
+    protected searchCurrent=-1;
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
@@ -480,6 +497,177 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         this.setState({});
         await this.saveCollapsedCells();
     }
+    protected getCellEditorView(cellIndex:number):cmv.EditorView|null{
+        let cell=this.getCellList().at(cellIndex)?.ref.current as CodeMirrorCodeCell|undefined;
+        return cell?.refCodeMirrorInputEditor.current?.codemirrorEditorView??null;
+    }
+    /** 按 cell 顺序收集所有 cell 输入中的匹配 */
+    protected collectSearchMatches(){
+        let result=new Array<{cellIndex:number,from:number,to:number}>();
+        if(this.searchQuery.length==0)return result;
+        let pattern=new RegExp(escapeRegExpForSearch(this.searchQuery),'gi');
+        let cells=this.getCellList();
+        for(let cellIndex=0;cellIndex<cells.length;cellIndex++){
+            let cell=cells[cellIndex].ref.current;
+            if(cell==null)continue;
+            let text=cell.getCellInput();
+            pattern.lastIndex=0;
+            let found:RegExpExecArray|null;
+            while((found=pattern.exec(text))!=null){
+                result.push({cellIndex,from:found.index,to:found.index+found[0].length});
+                if(found[0].length==0)pattern.lastIndex++;
+            }
+        }
+        return result;
+    }
+    /** 选中并滚动到第 index 个匹配（循环） */
+    protected selectSearchMatch(index:number,scrollToList=true){
+        let count=this.searchMatches.length;
+        if(count==0){
+            this.searchCurrent=-1;
+            this.setState({});
+            return;
+        }
+        index=((index%count)+count)%count;
+        this.searchCurrent=index;
+        let match=this.searchMatches[index];
+        let view=this.getCellEditorView(match.cellIndex);
+        if(view!=null){
+            let docLength=view.state.doc.length;
+            let from=Math.min(match.from,docLength);
+            let to=Math.min(match.to,docLength);
+            view.dispatch({
+                selection:{anchor:from,head:to},
+                effects:cmv.EditorView.scrollIntoView(from,{y:'center'})
+            });
+        }
+        if(scrollToList)this.scrollToCell(match.cellIndex);
+        this.setState({});
+    }
+    protected updateSearch(selectFirst=false){
+        this.searchMatches=this.collectSearchMatches();
+        if(this.searchMatches.length==0){
+            this.searchCurrent=-1;
+            this.setState({});
+        }else if(selectFirst){
+            this.selectSearchMatch(0,false);
+        }else{
+            this.searchCurrent=Math.min(this.searchCurrent,this.searchMatches.length-1);
+            if(this.searchCurrent<0)this.searchCurrent=0;
+            this.setState({});
+        }
+    }
+    protected searchNext(){
+        let count=this.searchMatches.length;
+        if(count==0)return;
+        this.selectSearchMatch(this.searchCurrent<0?0:this.searchCurrent+1);
+    }
+    protected searchPrev(){
+        let count=this.searchMatches.length;
+        if(count==0)return;
+        this.selectSearchMatch(this.searchCurrent<0?count-1:this.searchCurrent-1);
+    }
+    /** 替换当前选中的匹配 */
+    protected replaceCurrentMatch(){
+        let count=this.searchMatches.length;
+        if(count==0 || this.searchQuery.length==0)return;
+        let index=this.searchCurrent<0?0:this.searchCurrent;
+        let match=this.searchMatches[index];
+        let view=this.getCellEditorView(match.cellIndex);
+        if(view==null)return;
+        let docLength=view.state.doc.length;
+        view.dispatch({changes:{from:Math.min(match.from,docLength),to:Math.min(match.to,docLength),insert:this.replaceQuery}});
+        this.searchMatches=this.collectSearchMatches();
+        if(this.searchMatches.length==0){
+            this.searchCurrent=-1;
+            this.setState({});
+        }else{
+            this.selectSearchMatch(Math.min(index,this.searchMatches.length-1));
+        }
+    }
+    /** 全部替换：逐个 cell 一次性 dispatch，避免多次 dispatch 造成位置偏移 */
+    protected replaceAllMatches(){
+        if(this.searchQuery.length==0)return;
+        let pattern=new RegExp(escapeRegExpForSearch(this.searchQuery),'gi');
+        for(let cellIndex=0;cellIndex<this.getCellList().length;cellIndex++){
+            let view=this.getCellEditorView(cellIndex);
+            if(view==null)continue;
+            let text=view.state.doc.toString();
+            let changes=new Array<{from:number,to:number,insert:string}>();
+            pattern.lastIndex=0;
+            let found:RegExpExecArray|null;
+            while((found=pattern.exec(text))!=null){
+                changes.push({from:found.index,to:found.index+found[0].length,insert:this.replaceQuery});
+                if(found[0].length==0)pattern.lastIndex++;
+            }
+            if(changes.length>0)view.dispatch({changes});
+        }
+        this.searchMatches=this.collectSearchMatches();
+        this.searchCurrent=this.searchMatches.length>0?0:-1;
+        this.setState({});
+    }
+    openSearch(){
+        if(this.searchVisible){
+            this.refSearchInput.current?.focus();
+            this.refSearchInput.current?.select();
+            return;
+        }
+        let focusIndex=this.getCellList().findIndex(t1=>t1.key===this.lastFocusCellKey);
+        let view=focusIndex>=0?this.getCellEditorView(focusIndex):null;
+        let selected=view?.state.selection.main;
+        if(view!=null && selected!=null && !selected.empty){
+            let text=view.state.doc.sliceString(selected.from,selected.to);
+            if(text.length>0 && text.indexOf('\n')<0)this.searchQuery=text;
+        }
+        this.searchVisible=true;
+        this.searchMatches=this.collectSearchMatches();
+        this.searchCurrent=this.searchMatches.length>0?0:-1;
+        this.setState({});
+        requestAnimationFrame(()=>{
+            this.refSearchInput.current?.focus();
+            this.refSearchInput.current?.select();
+        });
+    }
+    async closeSearch(){
+        this.searchVisible=false;
+        this.searchMatches=[];
+        this.searchCurrent=-1;
+        this.setState({});
+        await this.getCellList().find(t1=>t1.key===this.lastFocusCellKey)?.ref.current?.setAsEditTarget();
+    }
+    protected onSearchBarKeyDown(ev:React.TargetedKeyboardEvent<HTMLDivElement>){
+        if(ev.key=='Enter'){
+            ev.preventDefault();
+            if(ev.shiftKey)this.searchPrev();else this.searchNext();
+        }else if(ev.key=='Escape'){
+            ev.preventDefault();
+            this.closeSearch();
+        }else if((ev.ctrlKey||ev.metaKey)&&ev.key.toLowerCase()=='f'){
+            ev.preventDefault();
+            this.refSearchInput.current?.focus();
+            this.refSearchInput.current?.select();
+        }
+    }
+    protected renderSearchBar(){
+        let count=this.searchMatches.length;
+        let inputStyle:React.CSSProperties={width:'150px',fontFamily:'monospace'};
+        return <div style={{position:'absolute',top:'6px',right:'16px',zIndex:300,
+            display:'flex',flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:'4px',
+            backgroundColor:'white',border:'solid 1px grey',padding:'3px 6px',
+            boxShadow:'0 2px 6px rgba(0,0,0,0.25)',fontSize:'12px'}}
+            onKeyDown={(ev)=>this.onSearchBarKeyDown(ev)}>
+            <input ref={this.refSearchInput} value={this.searchQuery} placeholder="Find in all cells" style={inputStyle}
+                onInput={(ev:any)=>{this.searchQuery=ev.currentTarget.value;this.updateSearch(true);}}/>
+            <span style={{minWidth:'42px',textAlign:'center'}}>{count>0?`${this.searchCurrent+1}/${count}`:'0/0'}</span>
+            <a href="javascript:;" onClick={()=>this.searchPrev()} title="Previous match">Prev</a>
+            <a href="javascript:;" onClick={()=>this.searchNext()} title="Next match">Next</a>
+            <input value={this.replaceQuery} placeholder="Replace with" style={inputStyle}
+                onInput={(ev:any)=>{this.replaceQuery=ev.currentTarget.value;this.setState({});}}/>
+            <a href="javascript:;" onClick={()=>this.replaceCurrentMatch()} title="Replace current match">Replace</a>
+            <a href="javascript:;" onClick={()=>this.replaceAllMatches()} title="Replace all matches">All</a>
+            <a href="javascript:;" onClick={()=>this.closeSearch()} title="Close search">Close</a>
+        </div>;
+    }
     protected onTypescriptDeclChange=async ()=>{
         if(this.codeContext==undefined)return;
         let decls=await this.codeContext!.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'getNotebookEnvAllTypeDecl'},[]) as Array<{uid:string,decl:string}>;
@@ -509,6 +697,14 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
             size.height=size.height*0.8;
         }
         (await newWindow.windowRef.waitValid()).layout({width:size.width,height:size.height})
+    }
+    override jsx(): React.ComponentChild {
+        let content=super.jsx();
+        if(content==null)return content;
+        return <div style={{position:'relative',width:'100%',height:'100%'}}>
+            {content}
+            {this.searchVisible?this.renderSearchBar():null}
+        </div>;
     }
     override render(): React.ComponentChild {
         if(this.initialized.done){
@@ -563,6 +759,7 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
                     }
                 }}
                 onGotoDefinitionOpenView={(def)=>this.gotoDefinitionOpenView(def)}
+                onOpenSearch={()=>this.openSearch()}
                 divStyle={cellCssStyle}
                 {...this.cellProps}
             />
