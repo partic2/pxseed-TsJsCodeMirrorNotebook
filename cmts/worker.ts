@@ -534,7 +534,7 @@ export class TsServerWorker {
                 continue;
             }
             entries.push({
-                name: file.name + '/',
+                name: file.name,
                 kind: tsImpl.ScriptElementKind.moduleElement,
                 kindModifiers: '',
                 sortText: '0' + file.name,

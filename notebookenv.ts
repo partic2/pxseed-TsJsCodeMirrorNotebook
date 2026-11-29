@@ -50,6 +50,7 @@ export async function initNotebookCodeEnv(_ENV?:any){
         }
         _ENV.jsnotebook[__name__]=nbexp;
         _ENV.jsnotebook.notebookViewer.openNotebookFileInWebui=(path:string)=>_ENV.jsnotebook.callMethodAttachedOnNotebookViewer('openNotebookFileInWebui',[path])
+        _ENV.jsnotebook.notebookViewer.openNotebookFileInWebuiRepl=(path:string)=>_ENV.jsnotebook.callMethodAttachedOnNotebookViewer('openNotebookFileInWebuiRepl',[path])
         nbexp.typeDecl.add({uid:__name__+'.ENV',decl:`
 declare let _ENV:any
 declare function deleteVariables(name: string[]): void;
@@ -58,7 +59,8 @@ declare let tasks:Record<string,Task>
 interface __type__ENV_jsnotebook_notebookViewer {
     hasMethod(name: string): Promise<boolean>;
     reconnectCodeContextSoon():Promise<void>;
-    openNotebookFileInWebui(path:string):Promise<void>
+    openNotebookFileInWebui(path:string):Promise<void>;
+    openNotebookFileInWebuiRepl(path:string):Promise<void>;
 }
 interface __type__ENV_jsnotebook {
     callMethodAttachedOnNotebookViewer(name: string, argv?: any[], waitResult?: boolean): Promise<any>;

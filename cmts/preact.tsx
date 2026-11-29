@@ -45,8 +45,7 @@ export class TypescriptCodemirrorEditor<P={}> extends CodeMirrorEditor<P&Partial
     fileUri?:string;
     remoteDocUpdating=new mutex();
     getDocumentTextForLanguageService(){
-        let t1=this.codemirrorEditorView!.state.doc.toString();
-        return t1;
+        return this.codemirrorEditorView?.state.doc.toString()??'';
     }
     languageServiceDocumentLength=0;
     languageServiceDocumentRange():[number,number]{
@@ -82,6 +81,11 @@ export class TypescriptCodemirrorEditor<P={}> extends CodeMirrorEditor<P&Partial
     }
     async syncRemoteDocument(){
         if(this.tsserver==undefined)return;;
+        //编辑器视图是组件挂载后异步创建的, 需等待其就绪, 否则会读到空文本或抛异常
+        for(let t1=0;t1<500&&this.codemirrorEditorView==null;t1++){
+            await sleep(10);
+        }
+        if(this.codemirrorEditorView==null)return;
         let code=this.getDocumentTextForLanguageService();
         let range=this.languageServiceDocumentRange();
         await this.tsserver

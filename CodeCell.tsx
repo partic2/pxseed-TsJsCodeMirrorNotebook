@@ -20,6 +20,8 @@ import { rootWindowGroup } from 'partic2/pComponentUi/window';
 
 let __name__=requirejs.getLocalRequireModule(require);
 let log=logger.getLogger(__name__);
+/** jsnotebook.extra 中保存已执行的自动import语句的键名，用于重新加载notebook时恢复运行环境 */
+export let AutoImportExtraKey=__name__+'.autoImports';
 export var css={
     inputCell:GenerateRandomString(),
     outputCell:GenerateRandomString(),
@@ -38,6 +40,36 @@ function escapeRegExpForSearch(text:string){
     return text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 }
 
+/** 统计代码中括号的未闭合数量，为 0 表示可以认为语句/块已完整，用于 Enter 运行模式判断 */
+function countBracket(s:string){
+    let bracketMatch=0;
+    bracketMatch+=(s.match(/\{/g)?.length??0)-(s.match(/\}/g)?.length??0);
+    bracketMatch+=(s.match(/\(/g)?.length??0)-(s.match(/\)/g)?.length??0);
+    bracketMatch+=(s.match(/\[/g)?.length??0)-(s.match(/\]/g)?.length??0);
+    return bracketMatch;
+}
+
+/** 从文本中提取import声明(支持跨行的import语句)，用于把自动import同步到运行环境 */
+function collectImportStatements(text:string){
+    let result=new Array<string>();
+    let current:string|null=null;
+    for(let line of text.split('\n')){
+        if(current==null){
+            if(!/^\s*import\s/.test(line))continue;
+            current=line;
+        }else{
+            current+='\n'+line;
+        }
+        let trimmed=current.trim();
+        //语句结束: 分号结尾 / from 'xxx' 结尾 / 副作用import
+        if(/;\s*$/.test(trimmed) || /from\s+['"][^'"]*['"]\s*$/.test(trimmed) || /^import\s+['"][^'"]*['"]\s*$/.test(trimmed)){
+            if(!/^import\s+type\s/.test(trimmed))result.push(trimmed);
+            current=null;
+        }
+    }
+    return result;
+}
+
 class PlainTextCell{
     text:string='';
     languageServiceDocumentLength=0;
@@ -53,6 +85,8 @@ class PlainTextCell{
 export class TypescriptNotebookControl{
     remoteDocUpdating=new mutex();
     cells=new Array<{editor?:NotebookCellTypescriptCodemirrorEditor,plainText?:PlainTextCell}>();
+    /** 已经同步到当前运行环境的import语句, 避免重复执行 */
+    executedImports=new Set<string>();
     constructor(public tsFile:string,public tsserver:TsServerWorker){}
     languageServiceDocumentLengthFor(cell:{editor?:NotebookCellTypescriptCodemirrorEditor,plainText?:PlainTextCell}){
         if(cell.plainText!=undefined){
@@ -104,6 +138,19 @@ export class TypescriptNotebookControl{
     deleteCell(pos:number){
         this.remoteDocUpdating.exec(async ()=>{
             let cell=this.cells[pos];
+            if(cell==null)return;
+            let offset=this.languageServiceDocumentOffsetFor(cell);
+            let end=offset+this.languageServiceDocumentLengthFor(cell);
+            this.cells.splice(pos,1);
+            await this.tsserver.updateFile({uri:this.tsFile,code:'',range:[offset,end]});
+        })
+    }
+    /** 按编辑器实例删除cell(索引可能因其它插入/删除而漂移) */
+    deleteEditorCell(editor:NotebookCellTypescriptCodemirrorEditor){
+        this.remoteDocUpdating.exec(async ()=>{
+            let pos=this.cells.findIndex(t1=>t1.editor===editor);
+            if(pos<0)return;
+            let cell=this.cells[pos];
             let offset=this.languageServiceDocumentOffsetFor(cell);
             let end=offset+this.languageServiceDocumentLengthFor(cell);
             this.cells.splice(pos,1);
@@ -112,8 +159,12 @@ export class TypescriptNotebookControl{
     }
 }
 
-export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCodemirrorEditor<P&Partial<Pick<NotebookCellTypescriptCodemirrorEditor,'notebookControl'>>>{
+export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCodemirrorEditor<P&Partial<Pick<NotebookCellTypescriptCodemirrorEditor,'notebookControl'|'onAutoImport'>>>{
     __notebookControl:TypescriptNotebookControl|undefined;
+    /** 自动import代码被应用到cell后回调, 用于在实际运行环境中执行这些import语句 */
+    onAutoImport?:(code:string)=>void;
+    /** 正在解析/应用自动import的任务; 运行cell前需等待它完成, 否则符号可能还未进入运行环境 */
+    pendingAutoImport:Promise<void>|null=null;
     set notebookControl(v:TypescriptNotebookControl|undefined){
         this.__notebookControl=v;
         if(v!=undefined){
@@ -188,6 +239,30 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                 currOffset += cellLen;
             }
         }
+        // 自动import需要在代码运行环境中执行, 否则符号只在类型层面存在。
+        // 注意1: 自动import可能是对已有import声明的局部修改(如追加specifier), 不是完整的import语句。
+        // 注意2: 若notebook中已存在同模块的import, TS会把符号追加到那个import上(可能在任意cell),
+        //        所以这里扫描所有cell而不仅是head cell。
+        this.syncNotebookImportsToCodeContext();
+    }
+
+    /** 把所有cell中的import声明同步到代码运行环境执行 */
+    protected syncNotebookImportsToCodeContext() {
+        if (this.onAutoImport == null) return;
+        const nc = this.notebookControl;
+        if (nc == null) return;
+        for (const cell of nc.cells) {
+            let text: string | null = null;
+            if (cell.plainText != null) {
+                text = cell.plainText.text;
+            } else if (cell.editor != null) {
+                text = cell.editor.codemirrorEditorView?.state.doc.toString() ?? null;
+            }
+            if (text == null) continue;
+            for (const importCode of collectImportStatements(text)) {
+                this.onAutoImport(importCode);
+            }
+        }
     }
 
     /** 懒解析自动 import 的 codeActions 并应用（apply 内部调用，fire-and-forget） */
@@ -196,6 +271,7 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
         entryName: string,
         source?: string,
         data?: unknown,
+        kind?: string,
     ) {
         try {
             if (this.tsserver == undefined) return;
@@ -208,6 +284,12 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
             });
             if (codeActions && codeActions.length > 0) {
                 this.applyCodeActions(codeActions);
+            } else if (source != undefined && this.onAutoImport != null
+                && /^[A-Za-z_$][\w$]*$/.test(entryName)) {
+                // 拿不到codeAction时, 按补全项直接构造import在运行环境执行
+                this.onAutoImport(kind === 'module'
+                    ? `import * as ${entryName} from ${JSON.stringify(source)};`
+                    : `import { ${entryName} } from ${JSON.stringify(source)};`);
             }
         } catch (e) {
             log.warn('resolveAndApplyAutoImport failed', e);
@@ -245,9 +327,13 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                 const applyWithAutoImport = (dispatchChange: () => void) => {
                     dispatchChange();
                     if (needsAutoImport) {
-                        void self.resolveAndApplyAutoImport(
-                            originalPos, t1.label, t1.source, t1.data,
+                        let task = self.resolveAndApplyAutoImport(
+                            originalPos, t1.label, t1.source, t1.data, String(t1.kind),
                         );
+                        //只有开启自动import运行时, 运行cell前才需要等待它完成
+                        if (self.onAutoImport != null) {
+                            self.pendingAutoImport = task;
+                        }
                     }
                 };
 
@@ -288,13 +374,15 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
 
 
 
-export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'|'collapsed'|'onToggleCollapse'|'onOpenSearch'>>> implements CodeCellControl{
+export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<CodeMirrorCodeCell,'notebookControl'|'onGotoDefinitionOpenView'|'collapsed'|'onToggleCollapse'|'onOpenSearch'|'autoRunImport'>>> implements CodeCellControl{
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
     onGotoDefinitionOpenView?:(def:TsServerNameDefinition)=>void;
     /** 请求打开 list 级搜索（由 CodeMirrorCellList 提供） */
     onOpenSearch?:()=>void;
+    /** 是否把自动import同步到代码运行环境(目前只由SimpleRepl开启) */
+    autoRunImport?:boolean;
     notebookControl?:TypescriptNotebookControl;
     collapsed?:boolean;
     onToggleCollapse?:()=>void;
@@ -318,6 +406,34 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
     getCellInputHtml(){
         return this.refCodeMirrorInputEditor.current?.containerDiv.current?.innerHTML??null;
     }
+    override async runCode(){
+        //先等待自动import同步到运行环境, 否则刚补全的符号在运行时可能还未定义
+        try{
+            await Promise.race([this.refCodeMirrorInputEditor.current?.pendingAutoImport,sleep(3000)]);
+        }catch(e){}
+        await super.runCode();
+    }
+    /** 把自动import得到的代码交给代码运行环境执行, 使符号在运行时立即可用 */
+    async runAutoImportCode(code:string){
+        if(this.codeContext==undefined)return;
+        const nc=this.notebookControl;
+        if(nc!=null){
+            if(nc.executedImports.has(code))return;
+            nc.executedImports.add(code);
+        }
+        //同时记录到 jsnotebook.extra，重新加载.ijsnb后可恢复运行环境
+        let record=`if(_ENV.jsnotebook){(()=>{let e=_ENV.jsnotebook.extra;let k=${JSON.stringify(AutoImportExtraKey)};let a=e[k]||(e[k]=[]);if(!a.includes(${JSON.stringify(code)}))a.push(${JSON.stringify(code)});})()}`;
+        try{
+            let {err}=await this.codeContext.runCode(record+'\n'+code,'');
+            if(err!=null){
+                log.warn('run auto import code failed',err);
+                nc?.executedImports.delete(code);
+            }
+        }catch(e){
+            log.warn('run auto import code failed',e);
+            nc?.executedImports.delete(code);
+        }
+    }
     protected resetTooltips(){
     }
     protected override async requestCodeComplete(): Promise<void> {}
@@ -328,11 +444,24 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         (await import(module))[functionName](...argv,{codeCell:this,codeContext:this.codeContext})
     }
     override async componentDidMount() {
-        //TODO:support Enter key?
         let editor=await this.refCodeMirrorInputEditor.waitValid();
         editor.addKeybinding({
             key:'Ctrl-Enter',
             run:(t)=>{this.runCode();return true}
+        });
+        // Enter 运行模式(runCodeKey==='Enter')：括号已配平时按 Enter 直接运行 cell；
+        // 括号未闭合时按普通 Enter 处理(换行+自动缩进)。
+        // 补全只允许用Tab接受：Enter一律不接受补全，若补全弹窗打开则先关闭。
+        editor.addKeybinding({
+            key:'Enter',
+            run:(view)=>{
+                if(view.composing)return false;
+                cmac.closeCompletion(view);
+                if(this.getRunCodeKey()!=='Enter')return false;
+                if(countBracket(view.state.doc.toString())!=0)return false;
+                this.runCode();
+                return true;
+            }
         });
         // 覆盖 basicSetup 内置搜索面板的 Mod-f，改为触发 list 级搜索
         editor.addKeybinding({
@@ -394,17 +523,25 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         }
         return <NotebookCellTypescriptCodemirrorEditor ref={this.refCodeMirrorInputEditor}
             divStyle={editorStyle}
+            onAutoImport={this.autoRunImport===true?((code)=>this.runAutoImportCode(code)):undefined}
             onGotoDefinitionOpenView={(def)=>this.onGotoDefinitionOpenView?.(def)}/>
     }
     async setAsEditTarget(){
-        (await this.refCodeMirrorInputEditor.waitValid()).focus();
+        let editor=await this.refCodeMirrorInputEditor.waitValid();
+        // codemirror 的 EditorView 是在组件挂载后异步创建的，等视图就绪再聚焦
+        for(let t1=0;t1<10 && editor.codemirrorEditorView==null;t1++){
+            await sleep(20);
+        }
+        editor.codemirrorEditorView?.focus();
     }
 }
 
-export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
+export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{autoRunImport?:boolean}>{
     protected remoteNotebookFile=new future<{id:string,uri:string}>();
     protected headCell=new PlainTextCell();
     protected notebookControl?:TypescriptNotebookControl;
+    /** 是否把自动import同步到代码运行环境(目前只由SimpleRepl开启, 默认关闭) */
+    autoRunImport?:boolean;
     /** 已折叠的 cell，key 为 cell key，持久化到 jsnotebook.extra[__name__] */
     protected collapsedCells:Record<string,boolean>={};
     protected refSearchInput=new ReactRefEx<HTMLInputElement>();
@@ -437,7 +574,10 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         let k=await super.newCell(afterCellKey, newKey);
         let list=this.getCellList();
         let found=list.findIndex(t1=>t1.key===k);
-        assert(found>=0);
+        if(found<0){
+            //list可能已被整体重建(如打开notebook文件/新建REPL时loadFrom), 该cell已不存在
+            return k;
+        }
         this.__pendingSyncNotebookControlFn.push(async ()=>{
             let editor=await (await list[found].ref.waitValid() as CodeMirrorCodeCell).refCodeMirrorInputEditor.waitValid();
             this.notebookControl!.insertEditorCell(found<list.length-1?found+1:'end',editor);
@@ -450,7 +590,13 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         let found=list.findIndex(t1=>t1.key===cellKey)!;
         if(found>=0){
             this.__pendingSyncNotebookControlFn.push(async ()=>{
-                this.notebookControl!.deleteCell(found+1);
+                //优先按编辑器实例删除, 避免cell顺序变化导致索引失效
+                let editor=(list[found]?.ref.current as CodeMirrorCodeCell|undefined)?.refCodeMirrorInputEditor.current;
+                if(editor!=undefined){
+                    this.notebookControl!.deleteEditorCell(editor);
+                }else{
+                    this.notebookControl!.deleteCell(found+1);
+                }
             })
         }
         this.__syncNotebookControl();
@@ -675,10 +821,29 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
     }
     protected async attachCodeContext(codeContext: RunCodeContext) {
         await super.attachCodeContext(codeContext);
+        //新的运行环境需要重新执行import
+        this.notebookControl?.executedImports.clear();
         codeContext.event.addEventListener(path.join(__name__,'../notebookenv')+'.declChange',this.onTypescriptDeclChange);
         await codeContext.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'initNotebookCodeEnv'},[]);
+        if(this.props.autoRunImport===true){
+            await this.restoreAutoImports(codeContext);
+        }
         this.setState({},()=>this.onTypescriptDeclChange());
         await this.loadCollapsedCells();
+    }
+    /** 恢复先前自动import过的语句(保存在jsnotebook.extra中), 使符号在运行环境中可用 */
+    protected async restoreAutoImports(codeContext: RunCodeContext) {
+        try {
+            const { stringResult } = await codeContext.runCode(
+                `return JSON.stringify((_ENV.jsnotebook&&_ENV.jsnotebook.extra&&_ENV.jsnotebook.extra[${JSON.stringify(AutoImportExtraKey)}])||[])`, '');
+            const imports: unknown = stringResult != null ? JSON.parse(stringResult) : [];
+            if (Array.isArray(imports) && imports.length > 0) {
+                const { err } = await codeContext.runCode(imports.join('\n'), '');
+                if (err != null) log.warn('restore auto imports failed', err);
+            }
+        } catch (e) {
+            log.warn('restore auto imports failed', e);
+        }
     }
     protected async detachCodeContext(codeContext: RunCodeContext): Promise<void> {
         await super.detachCodeContext(codeContext);
@@ -725,6 +890,7 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props>{
         }else{
             return <CodeMirrorCodeCell ref={v.ref} key={v.key} 
                 codeContext={this.codeContext} notebookControl={this.notebookControl}
+                autoRunImport={this.autoRunImport===true}
                 collapsed={this.collapsedCells[v.key]===true}
                 onToggleCollapse={()=>this.toggleCellCollapsed(v.key)}
                 customBtns={this.getCellCustomBtns(v.key)}
@@ -777,8 +943,13 @@ export class CodeMirrorNotebook extends NotebookViewer{
     async openNotebookFileInWebui(path:string){
         await openNewWindow(<CodeMirrorNotebook contextRpc={this.props.contextRpc} notebookPath={path} />,{title:path,layoutHint:__name__+'.notebook'})
     }
+    async openNotebookFileInWebuiRepl(path:string){
+        let t1=await import('./SimpleRepl');
+        t1.openSimpleRepl({notebookPath:path});
+    }
     protected renderCodeCellList(): React.JSX.Element {
         return <CodeMirrorCellList codeContext={this.codeContext!} ref={this.reactCodeCellList} cellProps={{
+            runCodeKey:'Enter',
             onInputChange:(target)=>this.onCellInputChange(target)
         }}/>
     }
