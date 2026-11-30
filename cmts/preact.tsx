@@ -79,12 +79,19 @@ export class TypescriptCodemirrorEditor<P={}> extends CodeMirrorEditor<P&Partial
         },
         })
     }
+    protected override async _initialize(): Promise<void> {
+        await super._initialize();
+        this.reactComponentLifecycleEvent.componentDidMount.setListener(__name__+'.TypescriptCodemirrorEditor',
+            async ()=>{
+                this.addKeybinding({
+                    key:'Tab',
+                    run:(v)=>cmac.acceptCompletion(v)
+                });
+                await this.remoteDocUpdating.exec(async ()=>this.syncRemoteDocument());
+        })
+    }
     async syncRemoteDocument(){
         if(this.tsserver==undefined)return;;
-        //编辑器视图是组件挂载后异步创建的, 需等待其就绪, 否则会读到空文本或抛异常
-        for(let t1=0;t1<500&&this.codemirrorEditorView==null;t1++){
-            await sleep(10);
-        }
         if(this.codemirrorEditorView==null)return;
         let code=this.getDocumentTextForLanguageService();
         let range=this.languageServiceDocumentRange();
@@ -94,14 +101,6 @@ export class TypescriptCodemirrorEditor<P={}> extends CodeMirrorEditor<P&Partial
                 range
             });
         this.languageServiceDocumentLength=code.length;
-    }
-    override async componentDidMount(){
-        await super.componentDidMount();
-        this.addKeybinding({
-            key:'Tab',
-            run:(v)=>cmac.acceptCompletion(v)
-        });
-        await this.remoteDocUpdating.exec(async ()=>this.syncRemoteDocument());
     }
     override async onDocumentChangeInClass(update: cmv.ViewUpdate): Promise<void> {
         await super.onDocumentChangeInClass(update);

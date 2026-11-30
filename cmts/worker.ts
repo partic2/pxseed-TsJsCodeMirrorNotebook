@@ -39,22 +39,6 @@ if (typeof (globalThis as any).Intl.Collator === 'undefined') {
 let __name__ = requirejs.getLocalRequireModule(require);
 let log = logger.getLogger(__name__);
 
-// ---------- 路径工具 ----------
-// webutils.path 兼容 Node path，优先用 posix 语义避免 Windows 分隔符
-const P: {
-    join: (...parts: string[]) => string;
-    dirname: (p: string) => string;
-    basename: (p: string) => string;
-} = (path as any).posix ?? path;
-
-/** 把 VFS 内的绝对路径转成传给 SimpleFileSystem 的路径（相对 dataDir） */
-function absToFsPath(absPath: string, rootDir: string): string {
-    const r = rootDir.replace(/\/+$/, '');
-    if (absPath === r) return '';
-    if (absPath.startsWith(r + '/')) return absPath.slice(r.length + 1);
-    return absPath;
-}
-
 // ---------- 诊断转换 ----------
 function isDiagnosticWithLocation(
     diagnostic: ts.Diagnostic,
@@ -299,6 +283,13 @@ class NodeLanguageServerEnvironment {
         return r;
     }
 
+    /** 获取 openedScripts 中某个文件的当前 snapshot 全文 */
+    getScriptSnapshotText(fileName: string): string | undefined {
+        let f = this.openedScripts.get(fileName);
+        if (f == undefined || f.snapshot == undefined) return undefined;
+        return f.snapshot.getText(0, f.snapshot.getLength());
+    }
+
     updateFile(fileName: string, content: string, range?: [number, number]) {
         this.projectVersion++;
         let f = this.openedScripts.get(fileName);
@@ -343,6 +334,7 @@ interface CustomModuleExports {
 // 外部字面量类型注册表
 // 字面量样式：ExternalLiteralMagicMark+key
 // 例：@@ExternalLiteralMagicMark@@DefaultSimpleFileSystemPath
+// 用于标注类型时: path:'@@ExternalLiteralMagicMark@@DefaultSimpleFileSystemPath'|(string&{})
 // ============================================================
 export let externalLiteralTypeRegistry = new Map<string, {
     getAutocompletion?:(a0:{
@@ -354,21 +346,24 @@ export let externalLiteralTypeRegistry = new Map<string, {
     }) => Promise<Array<{label: string, kind?: string, details?: string}>>
 }>();
 
+
 /**
  * DefaultSimpleFileSystemPath：通过 defaultFileSystem.listdir 做文件/目录路径补全。
  *
- * 语义：
+ * 语义（与 cell 里书写路径的习惯一致：相对路径相对 www 根，绝对路径原样）：
  *  - 光标前的路径片段按 `/` 切分为 dirPart + prefix
- *  - dirPart 为空 → 列当前文件所在目录
- *  - dirPart 以 `/` 开头 → 相对 VFS 根（rootDir）
- *  - dirPart 以 `./` / `../` 开头或其他 → 相对当前文件所在目录
+ *  - dirPart 为空 → 列 www 根
+ *  - 绝对路径（`/...` 或 `C:/...`）原样传给 listdir
+ *  - `./`、`../` 及普通相对路径 → 拼到 www 根上再 listdir
  *  - 返回 label 是完整路径（因为主流程把替换范围设为字面量内部起点）
+ *
+ * 注意：不能基于 vfs.rootDir 换算。vfs 的 rootDir 恒为 '/'，
+ * 于是 "/data/x" 会被切成 "data/x"（相对路径），listdir 必然失败；
+ * 也不能依赖 fs 对相对路径的 cwd 解析，因为不同 worker 的 cwd 不一致。
  */
 externalLiteralTypeRegistry.set('DefaultSimpleFileSystemPath', {
-    async getAutocompletion({ node, tsserver, pos }) {
-        const env = tsserver.env;
-        const vfs = env?.vfs;
-        if (!env || !vfs || !defaultFileSystem) return [];
+    async getAutocompletion({ node, pos }) {
+        if (!defaultFileSystem) return [];
 
         const sourceFile = node.getSourceFile();
         const contentStart = node.getStart() + 1;
@@ -384,31 +379,24 @@ externalLiteralTypeRegistry.set('DefaultSimpleFileSystemPath', {
         const dirPart = lastSep >= 0 ? partialPath.slice(0, lastSep + 1) : '';
         const prefix = partialPath.slice(lastSep + 1);
 
-        const rootDir = vfs.rootDir.replace(/\/+$/, '');
-        const currentDir = P.dirname(sourceFile.fileName.replace(/\\/g, '/'));
-
-        // 计算要列出的绝对目录
-        let absDir: string;
+        const wwwRoot = getSimpleFileSysteNormalizedWWWRoot().replace(/\/+$/, '');
+        let dirToList: string;
         if (dirPart === '') {
-            absDir = currentDir;
-        } else if (dirPart.startsWith('/')) {
-            // 以 `/` 开头视为相对 VFS 根
-            absDir = P.join(rootDir, dirPart.replace(/^\/+/, ''));
+            dirToList = wwwRoot || '/';
+        } else if (/^([/\\]|[A-Za-z]:)/.test(dirPart)) {
+            dirToList = dirPart;
         } else {
-            // 相对当前文件（含 ./ ../ 和普通相对）
-            absDir = P.join(currentDir, dirPart);
+            dirToList = wwwRoot + '/' + dirPart;
         }
-        // 规范化：去掉尾部分隔符，处理 .. 等
-        absDir = P.dirname(P.join(absDir, '__placeholder__.tmp'));
-
-        // 转成传给 SimpleFileSystem 的路径（相对 dataDir）
-        const fsDir = absToFsPath(absDir, rootDir);
-
+        dirToList = dirToList.replace(/\/+$/, '') || '/';
+        if(!dirToList.startsWith('/')){
+            dirToList = '/' + dirToList;
+        }
         let list: Array<{ name: string; type: 'dir' | 'file' }>;
         try {
-            list = await defaultFileSystem.listdir(fsDir);
+            list = await defaultFileSystem.listdir(dirToList);
         } catch (e) {
-            log.warn('DefaultSimpleFileSystemPath listdir failed', fsDir, e);
+            log.warn('DefaultSimpleFileSystemPath listdir failed', dirToList, e);
             return [];
         }
 
@@ -419,8 +407,7 @@ externalLiteralTypeRegistry.set('DefaultSimpleFileSystemPath', {
             if (lowerPrefix && !item.name.toLowerCase().startsWith(lowerPrefix)) continue;
             const isDir = item.type === 'dir';
             entries.push({
-                // 完整路径：dirPart + 名字（目录带尾部斜杠，便于继续下钻）
-                label: dirPart + item.name + (isDir ? '/' : ''),
+                label: dirPart + item.name ,
                 kind: isDir ? 'directory' : 'file',
             });
         }
@@ -560,6 +547,12 @@ export class TsServerWorker {
         env.updateFile(path, code, range);
         await env.getSourceFile(path);
         return true;
+    }
+
+    /** 获取 TypeScript 语言服务中某个已打开文件的当前 snapshot 全文 */
+    async getScriptSnapshotText({ uri }: { uri: string }): Promise<string | undefined> {
+        let path = this.convertUriToPath(uri);
+        return this.env?.getScriptSnapshotText(path);
     }
 
     async getLints({

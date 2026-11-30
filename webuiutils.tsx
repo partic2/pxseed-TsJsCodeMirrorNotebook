@@ -1,6 +1,6 @@
 import { EventBuffer, Singleton } from 'partic2/CodeRunner/jsutils2';
 import { importRemoteModule, easyCallRemoteJsonFunction, openConnectionFromUrl, IoOverPxprpc } from 'partic2/pxprpcClient/pxseedremotefuncs';
-import { getPersistentRegistered, ServerHostRpc, ServerHostWorker1Rpc, ServerHostWorker1RpcName, ServerHostWorker3ForComputeRpc } from 'partic2/pxprpcClient/registry';
+import { getPersistentRegistered, ServerHostRpc, ServerHostWorker1Rpc, ServerHostWorker1RpcName, ServerHostWorker2ForComputeRpc, ServerHostWorker3ForComputeRpc } from 'partic2/pxprpcClient/registry';
 import { GenerateRandomString, requirejs, Task, throwIfAbortError } from 'partic2/jsutils1/base';
 import { TjsSfs } from 'partic2/CodeRunner/JsEnviron';
 import { tjsFrom } from 'partic2/tjshelper/tjsonjserpc';
@@ -62,7 +62,7 @@ export class SimpleLogViewer extends React.Component<
 
 
 export let defaultTypescriptLanguageServiec=new Singleton(async ()=>{
-    let t=await importRemoteModule(ServerHostWorker3ForComputeRpc,'partic2/TsJsCodeMirrorNotebook/cmts/worker') as typeof import('partic2/TsJsCodeMirrorNotebook/cmts/worker')
+    let t=await importRemoteModule(ServerHostWorker2ForComputeRpc,'partic2/TsJsCodeMirrorNotebook/cmts/worker') as typeof import('partic2/TsJsCodeMirrorNotebook/cmts/worker')
     return await t.createTsServerWorker()
 })
 export let serverSide=new Singleton(async ()=>{

@@ -2,7 +2,14 @@ import { GenerateRandomString, requirejs } from "partic2/jsutils1/base";
 import { path } from "partic2/jsutils1/webutils";
 import { defaultFileSystem, ensureDefaultFileSystem, getSimpleFileSysteNormalizedWWWRoot } from "partic2/CodeRunner/JsEnviron";
 import { Singleton, utf8conv } from "partic2/CodeRunner/jsutils2";
+import { importRemoteModule } from "partic2/pxprpcClient/pxseedremotefuncs";
+import { ServerHostWorker2ForComputeRpc } from "partic2/pxprpcClient/registry";
 
+
+export let defaultTypescriptLanguageServiec=new Singleton(async ()=>{
+    let t=await importRemoteModule(ServerHostWorker2ForComputeRpc,'partic2/TsJsCodeMirrorNotebook/cmts/worker') as typeof import('partic2/TsJsCodeMirrorNotebook/cmts/worker')
+    return await t.createTsServerWorker()
+})
 
 let __name__ = requirejs.getLocalRequireModule(require);
 

@@ -1,7 +1,8 @@
 import { CodeContextEvent, LocalRunCodeContext, TaskLocalEnv } from "partic2/CodeRunner/CodeContext";
 import { GenerateRandomString, requirejs, WaitUntil } from "partic2/jsutils1/base";
 import { getTypescriptModuleTjs } from "partic2/packageManager/nodecompat";
-import {} from 'partic2/JsNotebook/workerinit'
+import { defaultTypescriptLanguageServiec } from "./serverSide";
+
 
 let __name__=requirejs.getLocalRequireModule(require);
 
@@ -46,6 +47,9 @@ export async function initNotebookCodeEnv(_ENV?:any){
                 getAll(){
                     return Array.from(this.__decl.values())
                 }
+            },
+            async getTypescriptServiceScriptText(uri?:string){
+                return (await defaultTypescriptLanguageServiec.get()).getScriptSnapshotText({uri:uri??'file://'+_ENV.fs.codePath});
             }
         }
         _ENV.jsnotebook[__name__]=nbexp;
@@ -55,21 +59,62 @@ export async function initNotebookCodeEnv(_ENV?:any){
 declare let _ENV:any
 declare function deleteVariables(name: string[]): void;
 import { Task,logger } from 'partic2/jsutils1/base';
-declare let tasks:Record<string,Task>
+declare let tasks: Record<string, Task>;
+
+type __tsnb_DefaultSimpleFileSystemPath = '@@ExternalLiteralMagicMark@@DefaultSimpleFileSystemPath' | (string & {});
+
+// 仿照 SimpleFileSystem 接口，但 path 参数用魔术字面量标注
+interface __type__SimpleFileSystem {
+    ensureInited(): Promise<void>;
+    writeAll(path: __tsnb_DefaultSimpleFileSystemPath, data: Uint8Array): Promise<void>;
+    readAll(path: __tsnb_DefaultSimpleFileSystemPath): Promise<Uint8Array | null>;
+    read(path: __tsnb_DefaultSimpleFileSystemPath, offset: number, buf: Uint8Array): Promise<number>;
+    write(path: __tsnb_DefaultSimpleFileSystemPath, offset: number, buf: Uint8Array): Promise<number>;
+    delete2(path: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
+    listdir(path: __tsnb_DefaultSimpleFileSystemPath): Promise<{ name: string, type: 'dir' | 'file' }[]>;
+    filetype(path: __tsnb_DefaultSimpleFileSystemPath): Promise<'dir' | 'file' | 'none'>;
+    mkdir(path: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
+    rename(path: __tsnb_DefaultSimpleFileSystemPath, newPath: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
+    stat(path: __tsnb_DefaultSimpleFileSystemPath): Promise<{ atime: Date, mtime: Date, ctime: Date, birthtime: Date, size: number }>;
+    truncate(path: __tsnb_DefaultSimpleFileSystemPath, newSize: number): Promise<void>;
+}
+
+interface __type__ENV_fs {
+    simple: __type__SimpleFileSystem;
+    codePath?: string;
+    loadScript(path: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
+    loadNotebook(path: __tsnb_DefaultSimpleFileSystemPath): Promise<any>;
+}
+
 interface __type__ENV_jsnotebook_notebookViewer {
+    openRpcChooser(): Promise<void>;
+    updateNotebookCodeCellsData(cellsData: string): Promise<void>;
+    setCodeCellsDataOnRemoteJsNotebook(): Promise<void>;
+    reconnectCodeContextSoon(): Promise<void>;
     hasMethod(name: string): Promise<boolean>;
-    reconnectCodeContextSoon():Promise<void>;
-    openNotebookFileInWebui(path:string):Promise<void>;
-    openNotebookFileInWebuiRepl(path:string):Promise<void>;
+    switchNotebookViewerImpl(implFactory?: { module: string, func: string }): Promise<void>;
+    openNotebookFileInWebui(path: string): Promise<void>;
+    openNotebookFileInWebuiRepl(path: string): Promise<void>;
 }
 interface __type__ENV_jsnotebook {
     callMethodAttachedOnNotebookViewer(name: string, argv?: any[], waitResult?: boolean): Promise<any>;
-    callFunctionInNotebookWebui(module:string,fnName:string,args:any[]):Promise<void>;
+    callFunctionInNotebookWebui(module: string, fnName: string, args: any[]): Promise<void>;
     notebookViewer: __type__ENV_jsnotebook_notebookViewer;
-    startupScript:string;
-    extra:Record<string,any>;
+    startupScript: string;
+    extra: Record<string, any>;
+    ['${__name__}']: {
+        typeDecl: {
+            add(a: { uid?: string, decl: string }): string;
+            del(uid: string): void;
+            getAll(): Array<{ uid: string, decl: string }>
+        };
+        getTypescriptServiceScriptText(uri?: string): Promise<string | undefined>;
+    }
 }
-declare let jsnotebook: __type__ENV_jsnotebook
+
+declare let jsnotebook: __type__ENV_jsnotebook;
+declare let fs:__type__ENV_fs;
+
 `})
     }
 }

@@ -177,10 +177,7 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
     constructor(props:any,ctx:any){
         super(props,ctx);
     }
-    
-    override async componentDidMount(): Promise<void> {
-        await super.componentDidMount();
-    }
+
     override getDocumentTextForLanguageService(): string {
         return this.getCurrentDocumentText()+'\n';
     }
@@ -340,24 +337,28 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                 if (t1.replacementSpan) {
                     const rsFrom = t1.replacementSpan.start - offset;
                     const rsTo = rsFrom + t1.replacementSpan.length;
+                    const insertLabel = t1.label;
                     return {
                         label: t1.label,
                         type: kindMap[String(t1.kind)] ?? t1.kind,
                         detail: (t1.details ?? ''),
                         apply: (_view: cmv.EditorView, _completion: cmac.Completion, _from: number, _to: number) => {
                             applyWithAutoImport(() => _view.dispatch({
-                                changes: { from: rsFrom, to: rsTo, insert: t1.label },
+                                changes: { from: rsFrom, to: rsTo, insert: insertLabel },
+                                selection: { anchor: rsFrom + insertLabel.length },
                             }));
                         },
                     } satisfies cmac.Completion;
                 } else {
+                    const insertLabel = t1.label;
                     return {
                         label: t1.label,
                         type: kindMap[String(t1.kind)] ?? t1.kind,
                         detail: (t1.details ?? ''),
                         apply: (_view: cmv.EditorView, _completion: cmac.Completion, from2: number, to2: number) => {
                             applyWithAutoImport(() => _view.dispatch({
-                                changes: { from: from2, to: to2, insert: t1.label },
+                                changes: { from: from2, to: to2, insert: insertLabel },
+                                selection: { anchor: from2 + insertLabel.length },
                             }));
                         },
                     } satisfies cmac.Completion;
@@ -443,35 +444,49 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         let {module,functionName,argv}=ev.data;
         (await import(module))[functionName](...argv,{codeCell:this,codeContext:this.codeContext})
     }
-    override async componentDidMount() {
-        let editor=await this.refCodeMirrorInputEditor.waitValid();
-        editor.addKeybinding({
-            key:'Ctrl-Enter',
-            run:(t)=>{this.runCode();return true}
-        });
-        // Enter 运行模式(runCodeKey==='Enter')：括号已配平时按 Enter 直接运行 cell；
-        // 括号未闭合时按普通 Enter 处理(换行+自动缩进)。
-        // 补全只允许用Tab接受：Enter一律不接受补全，若补全弹窗打开则先关闭。
-        editor.addKeybinding({
-            key:'Enter',
-            run:(view)=>{
-                if(view.composing)return false;
-                cmac.closeCompletion(view);
-                if(this.getRunCodeKey()!=='Enter')return false;
-                if(countBracket(view.state.doc.toString())!=0)return false;
-                this.runCode();
-                return true;
+    protected override async _initialize(): Promise<void> {
+        await super._initialize();
+        let listenrName=__name__+'.CodeMirrorCodeCell';
+        this.reactComponentLifecycleEvent.componentDidMount.setListener(listenrName,
+            async ()=>{
+                let editor=await this.refCodeMirrorInputEditor.waitValid();
+                editor.addKeybinding({
+                    key:'Ctrl-Enter',
+                    run:(t)=>{
+                        if(this.getRunCodeKey()=='Ctl+Ent'){
+                            this.runCode();return true
+                        }else{
+                            return false;
+                        }
+                    }
+                });
+                // Enter 运行模式(runCodeKey==='Enter')：括号已配平时按 Enter 直接运行 cell；
+                // 括号未闭合时按普通 Enter 处理(换行+自动缩进)。
+                // 补全只允许用Tab接受：Enter一律不接受补全，若补全弹窗打开则先关闭。
+                editor.addKeybinding({
+                    key:'Enter',
+                    run:(view)=>{
+                        if(view.composing)return false;
+                        cmac.closeCompletion(view);
+                        if(this.getRunCodeKey()!=='Enter')return false;
+                        if(countBracket(view.state.doc.toString())!=0)return false;
+                        this.runCode();
+                        return true;
+                    }
+                });
+                // 覆盖 basicSetup 内置搜索面板的 Mod-f，改为触发 list 级搜索
+                editor.addKeybinding({
+                    key:'Mod-f',
+                    run:()=>{this.onOpenSearch?.();return true}
+                });
+                this.updateCollapsedMaxHeight();
             }
-        });
-        // 覆盖 basicSetup 内置搜索面板的 Mod-f，改为触发 list 级搜索
-        editor.addKeybinding({
-            key:'Mod-f',
-            run:()=>{this.onOpenSearch?.();return true}
-        });
-        this.updateCollapsedMaxHeight();
-    }
-    override componentDidUpdate(){
-        this.updateCollapsedMaxHeight();
+        )
+        this.reactComponentLifecycleEvent.componentDidUpdate.setListener(listenrName,
+            async ()=>{
+                this.updateCollapsedMaxHeight();
+            }
+        )
     }
     /** 根据编辑器实际行高计算折叠时显示两行所需的高度 */
     protected updateCollapsedMaxHeight(){
@@ -824,12 +839,37 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
         //新的运行环境需要重新执行import
         this.notebookControl?.executedImports.clear();
         codeContext.event.addEventListener(path.join(__name__,'../notebookenv')+'.declChange',this.onTypescriptDeclChange);
+        codeContext.event.addEventListener('partic2/JsNotebook/notebook.NotebookViewer',this.__notebookViewerEventHandler);
         await codeContext.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'initNotebookCodeEnv'},[]);
         if(this.props.autoRunImport===true){
             await this.restoreAutoImports(codeContext);
         }
         this.setState({},()=>this.onTypescriptDeclChange());
         await this.loadCollapsedCells();
+    }
+    /** 处理 jsnotebook.callMethodAttachedOnNotebookViewer 发来的请求（SimpleRepl 场景没有 NotebookViewer 基类） */
+    __notebookViewerEventHandler=async (ev:CodeContextEvent)=>{
+        let {call,argv}=ev.data;
+        let resultFuture:future<{result?:any,error?:{message:string,stack?:string}}>|null=ev.data.result;
+        try{
+            let r1=(this as any)[call](...argv);
+            if(resultFuture!=null){
+                r1=await r1;
+                resultFuture.setResult({result:r1});
+            }
+        }catch(err:any){
+            if(resultFuture!=null){
+                resultFuture.setResult({error:{message:err.message,stack:err.stack}})
+            }
+        }
+    }
+    async getTypescriptSnapshot(uri?: string): Promise<string | undefined> {
+        let nc=this.notebookControl;
+        if(nc?.tsserver){
+            let nbUri=uri??nc.tsFile;
+            return await nc.tsserver.getScriptSnapshotText({uri:nbUri});
+        }
+        return undefined;
     }
     /** 恢复先前自动import过的语句(保存在jsnotebook.extra中), 使符号在运行环境中可用 */
     protected async restoreAutoImports(codeContext: RunCodeContext) {
@@ -848,6 +888,7 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
     protected async detachCodeContext(codeContext: RunCodeContext): Promise<void> {
         await super.detachCodeContext(codeContext);
         codeContext.event.removeEventListener(path.join(__name__,'../notebookenv')+'.declChange',this.onTypescriptDeclChange);
+        codeContext.event.removeEventListener('partic2/JsNotebook/notebook.NotebookViewer',this.__notebookViewerEventHandler);
     }
     async gotoDefinitionOpenView(def: TsServerNameDefinition){
         let {TypeScriptCodeFileViewer}=await import('./FileViewer')
@@ -949,7 +990,6 @@ export class CodeMirrorNotebook extends NotebookViewer{
     }
     protected renderCodeCellList(): React.JSX.Element {
         return <CodeMirrorCellList codeContext={this.codeContext!} ref={this.reactCodeCellList} cellProps={{
-            runCodeKey:'Enter',
             onInputChange:(target)=>this.onCellInputChange(target)
         }}/>
     }
