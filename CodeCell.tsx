@@ -662,6 +662,51 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
         let cell=this.getCellList().at(cellIndex)?.ref.current as CodeMirrorCodeCell|undefined;
         return cell?.refCodeMirrorInputEditor.current?.codemirrorEditorView??null;
     }
+    /** 聚焦并滚动到指定索引的cell(用于从搜索打开notebook时定位关键字所在cell) */
+    async focusCellByIndex(cellIndex:number){
+        //新窗口的尺寸是异步应用的，先等待列表容器完成布局
+        for(let i=0;i<100;i++){
+            let listDiv=this.rref.container.current;
+            if(listDiv!=null && listDiv.clientHeight>300)break;
+            await sleep(50);
+        }
+        let cells=this.getCellList();
+        if(cellIndex<0 || cellIndex>=cells.length)return;
+        let cell=await cells[cellIndex].ref.waitValid() as CodeMirrorCodeCell;
+        //cell较多时CodeMirror视图创建可能较慢，等待视图就绪
+        let editor=await cell.refCodeMirrorInputEditor.waitValid();
+        for(let i=0;i<40 && editor.codemirrorEditorView==null;i++){
+            await sleep(25);
+        }
+        let view=editor.codemirrorEditorView;
+        if(cellIndex===0){
+            view?.focus();
+            return;
+        }
+        //等待cell的布局位置稳定(新窗口以及大量cell的高度都是异步计算的, 过早滚动无效)
+        let lastTop=-1;
+        let stableCount=0;
+        for(let i=0;i<100;i++){
+            let cellDiv=cell.getContainerDiv();
+            let listDiv=this.rref.container.current;
+            if(cellDiv!=null && listDiv!=null){
+                let cellRect=cellDiv.getBoundingClientRect();
+                let listRect=listDiv.getBoundingClientRect();
+                let relTop=Math.round(cellRect.top-listRect.top);
+                if(cellRect.height>0 && relTop>0){
+                    stableCount++;
+                }else{
+                    stableCount=0;
+                }
+                if(stableCount>=3 && relTop===lastTop)break;
+                lastTop=relTop;
+            }
+            await sleep(50);
+        }
+        //聚焦cell, 浏览器通常会自动把目标cell滚动到可视区域
+        this.setCurrentEditing(this.list.at(cellIndex)!.key);
+        
+    }
     /** 按 cell 顺序收集所有 cell 输入中的匹配 */
     protected collectSearchMatches(){
         let result=new Array<{cellIndex:number,from:number,to:number}>();
@@ -975,11 +1020,22 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
 }
 
 export class CodeMirrorNotebook extends NotebookViewer{
+    /** initialCellIndex: 打开后自动聚焦/滚动到的cell索引(由notebook workspace搜索跳转传入) */
+    declare props: NotebookViewer['props'] & {initialCellIndex?:number};
     async useRpc(rpc?: { name: string | null; }): Promise<void> {
         await super.useRpc(rpc);
     }
     async doLoad(): Promise<void> {
         await super.doLoad();
+        let initialCellIndex=this.props.initialCellIndex;
+        if(initialCellIndex!=undefined){
+            try{
+                let cellList=await this.reactCodeCellList.waitValid() as CodeMirrorCellList;
+                await cellList.focusCellByIndex(initialCellIndex);
+            }catch(err){
+                log.warn('focus initial notebook cell failed',err);
+            }
+        }
     }
     async openNotebookFileInWebui(path:string){
         await openNewWindow(<CodeMirrorNotebook contextRpc={this.props.contextRpc} notebookPath={path} />,{title:path,layoutHint:__name__+'.notebook'})
