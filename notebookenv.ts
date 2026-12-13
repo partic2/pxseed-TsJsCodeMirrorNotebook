@@ -62,6 +62,8 @@ import { Task,logger } from 'partic2/jsutils1/base';
 declare let tasks: Record<string, Task>;
 
 type __tsnb_DefaultSimpleFileSystemPath = '@@ExternalLiteralMagicMark@@DefaultSimpleFileSystemPath' | (string & {});
+// pxseed 模块 ID（如 partic2/jsutils1/base），补全时按 source 目录列举模块
+type __tsnb_PxseedModuleName = '@@ExternalLiteralMagicMark@@PxseedModuleName' | (string & {});
 
 // 仿照 SimpleFileSystem 接口，但 path 参数用魔术字面量标注
 interface __type__SimpleFileSystem {
@@ -92,13 +94,13 @@ interface __type__ENV_jsnotebook_notebookViewer {
     setCodeCellsDataOnRemoteJsNotebook(): Promise<void>;
     reconnectCodeContextSoon(): Promise<void>;
     hasMethod(name: string): Promise<boolean>;
-    switchNotebookViewerImpl(implFactory?: { module: string, func: string }): Promise<void>;
+    switchNotebookViewerImpl(implFactory?: { module: __tsnb_PxseedModuleName, func: string }): Promise<void>;
     openNotebookFileInWebui(path: string): Promise<void>;
     openNotebookFileInWebuiRepl(path: string): Promise<void>;
 }
 interface __type__ENV_jsnotebook {
     callMethodAttachedOnNotebookViewer(name: string, argv?: any[], waitResult?: boolean): Promise<any>;
-    callFunctionInNotebookWebui(module: string, fnName: string, args: any[]): Promise<void>;
+    callFunctionInNotebookWebui(module: __tsnb_PxseedModuleName, fnName: string, args: any[]): Promise<void>;
     notebookViewer: __type__ENV_jsnotebook_notebookViewer;
     startupScript: string;
     extra: Record<string, any>;

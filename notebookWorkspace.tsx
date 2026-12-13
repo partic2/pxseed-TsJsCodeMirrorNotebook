@@ -1,17 +1,27 @@
 import * as React from 'preact'
 import { logger, requirejs, throwIfAbortError } from 'partic2/jsutils1/base'
 import { path } from 'partic2/jsutils1/webutils'
-import { utf8conv } from 'partic2/CodeRunner/jsutils2'
-import { NewWindowHandle, openNewWindow } from 'partic2/pComponentUi/workspace'
-import { ReactRefEx } from 'partic2/pComponentUi/domui'
+import { Singleton } from 'partic2/CodeRunner/jsutils2'
+import { NewWindowHandle, NewWindowHandleLists, openNewWindow } from 'partic2/pComponentUi/workspace'
+import { JsxClassComponent, ReactRefEx } from 'partic2/pComponentUi/domui'
 import { alert, confirm, prompt } from 'partic2/pComponentUi/window'
-import { easyCallRemoteJsonFunction, getPersistentRegistered, ServerHostRpcName, ServerHostWorker1RpcName } from 'partic2/pxprpcClient/registry'
+import { easyCallRemoteJsonFunction, getPersistentRegistered, ServerHostRpcName, ServerHostWorker1Rpc, ServerHostWorker1RpcName } from 'partic2/pxprpcClient/registry'
+import { importRemoteModule } from 'partic2/pxprpcClient/pxseedremotefuncs'
 import { NotebookFileData } from 'partic2/JsNotebook/workerinit'
 import { defaultServerFileSystem } from './webuiutils'
 import { CodeMirrorNotebook } from './CodeCell'
+import type { NotebookSearchResult, RunningNotebookInfo, SnippetPart } from './serverSide'
 
 let __name__=requirejs.getLocalRequireModule(require);
 let log=logger.getLogger(__name__);
+
+/** 服务端模块: 关键字搜索、运行中notebook查询等都在服务端完成 */
+let notebookServerModule=new Singleton(async ()=>{
+    return await importRemoteModule(ServerHostWorker1Rpc,'partic2/TsJsCodeMirrorNotebook/serverSide') as typeof import('./serverSide');
+});
+
+/** 由本模块打开的notebook窗口, key为规范化后的notebook路径 */
+let openedNotebookWindows=new Map<string,NewWindowHandle>();
 
 /**
  * Notebook workspace: 用一个目录集中存放 .ijsnb 文件，并提供管理界面。
@@ -41,21 +51,24 @@ export async function getNotebookWorkspaceDir(){
     return await workspaceDirPromise;
 }
 
-export interface NotebookEntry{
-    name:string;
-    path:string;
-    size:number;
-    mtime:Date;
-    /** 相对于workspace根目录的路径 */
-    relPath?:string;
-}
-
 export interface WorkspaceItem{
     name:string;
     path:string;
     type:'dir'|'file';
     size:number;
     mtime:Date;
+}
+
+/** 规范化路径用于比较: 统一分隔符、去掉末尾分隔符、忽略大小写 */
+function normalizePathKey(p:string){
+    return p.replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();
+}
+
+/** 判断 p 是否位于 root 之内(或等于 root) */
+function isPathInsideRoot(root:string,p:string){
+    let r=normalizePathKey(root);
+    let v=normalizePathKey(p);
+    return v===r || v.startsWith(r+'/');
 }
 
 /** 列出目录下的文件夹和notebook(文件夹在前) */
@@ -67,6 +80,7 @@ export async function listWorkspaceItems(dir:string):Promise<WorkspaceItem[]>{
         let isNotebook=child.type==='file' && child.name.toLowerCase().endsWith('.ijsnb');
         if(child.type!=='dir' && !isNotebook)continue;
         let itemPath=path.join(dir,child.name);
+        if(!isPathInsideRoot(dir,itemPath))continue;
         let size=0;
         let mtime=new Date(0);
         try{
@@ -80,121 +94,6 @@ export async function listWorkspaceItems(dir:string):Promise<WorkspaceItem[]>{
     }
     result.sort((a,b)=>Number(b.type==='dir')-Number(a.type==='dir') || a.name.localeCompare(b.name));
     return result;
-}
-
-/** 递归列出workspace内的所有notebook */
-export async function listAllNotebooks(dir:string,rootDir?:string):Promise<NotebookEntry[]>{
-    rootDir=rootDir??dir;
-    let fs=await defaultServerFileSystem.get();
-    let children=await fs.listdir(dir);
-    let result=new Array<NotebookEntry>();
-    for(let child of children){
-        let childPath=path.join(dir,child.name);
-        if(child.type==='dir'){
-            try{
-                result.push(...await listAllNotebooks(childPath,rootDir));
-            }catch(err){
-                throwIfAbortError(err);
-            }
-        }else if(child.name.toLowerCase().endsWith('.ijsnb')){
-            let size=0;
-            let mtime=new Date(0);
-            try{
-                let stat=await fs.stat(childPath);
-                size=stat.size;
-                mtime=stat.mtime;
-            }catch(err){
-                throwIfAbortError(err);
-            }
-            result.push({
-                name:child.name,path:childPath,size,mtime,
-                relPath:childPath.substring(rootDir.length).replace(/^[\\/]+/,'')
-            });
-        }
-    }
-    return result;
-}
-
-/** 从 .ijsnb 文件内容中提取可搜索的文本，保留各个cell的边界以便定位 */
-interface NotebookSearchContent{
-    /** 按cell顺序保存的cell输入 */
-    cells:string[];
-    /** startupScript等不属于cell的内容 */
-    other:string;
-}
-
-function extractNotebookSearchContent(data:Uint8Array):NotebookSearchContent{
-    let cells=new Array<string>();
-    let otherParts=new Array<string>();
-    try{
-        let fileData=JSON.parse(utf8conv(data));
-        if(typeof fileData.startupScript==='string' && fileData.startupScript.length>0){
-            otherParts.push(fileData.startupScript);
-        }
-        if(typeof fileData.cells==='string'){
-            try{
-                let cellsData=JSON.parse(fileData.cells);
-                for(let cell of (cellsData?.cellList??[])){
-                    cells.push(typeof cell?.cellInput==='string'?cell.cellInput:'');
-                }
-            }catch(err){}
-        }
-    }catch(err){}
-    return {cells,other:otherParts.join('\n')};
-}
-
-/** 找出包含关键字的cell: 优先返回包含全部关键字的cell, 否则返回包含任一关键字的第一个cell */
-function findMatchingCellIndex(cells:string[],terms:string[]):number|undefined{
-    for(let index=0;index<cells.length;index++){
-        let lower=cells[index].toLowerCase();
-        if(terms.every(t1=>lower.includes(t1)))return index;
-    }
-    for(let index=0;index<cells.length;index++){
-        let lower=cells[index].toLowerCase();
-        if(terms.some(t1=>lower.includes(t1)))return index;
-    }
-    return undefined;
-}
-
-function escapeRegExp(text:string){
-    return text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-}
-
-export interface SnippetPart{
-    text:string;
-    matched:boolean;
-}
-
-/** 生成包含第一个匹配位置的上下文片段，并标记匹配到的关键字 */
-function makeSnippet(text:string,terms:string[],contextLen=40):SnippetPart[]|null{
-    let lower=text.toLowerCase();
-    let matchStart=-1;
-    let matchLength=0;
-    for(let term of terms){
-        let index=lower.indexOf(term);
-        if(index>=0 && (matchStart<0 || index<matchStart)){
-            matchStart=index;
-            matchLength=term.length;
-        }
-    }
-    if(matchStart<0)return null;
-    let start=Math.max(0,matchStart-contextLen);
-    let end=Math.min(text.length,matchStart+matchLength+contextLen*2);
-    let slice=text.substring(start,end);
-    let pattern=new RegExp('('+terms.map(escapeRegExp).join('|')+')','gi');
-    let parts=new Array<SnippetPart>();
-    let last=0;
-    let found:RegExpExecArray|null;
-    while((found=pattern.exec(slice))!=null){
-        if(found.index>last)parts.push({text:slice.substring(last,found.index),matched:false});
-        parts.push({text:found[0],matched:true});
-        last=found.index+found[0].length;
-        if(found[0].length===0)pattern.lastIndex++;
-    }
-    if(last<slice.length)parts.push({text:slice.substring(last),matched:false});
-    if(start>0)parts.unshift({text:'…',matched:false});
-    if(end<text.length)parts.push({text:'…',matched:false});
-    return parts;
 }
 
 interface DisplayItem{
@@ -211,10 +110,10 @@ interface DisplayItem{
     cellIndex?:number;
 }
 
-export class NotebookWorkspace extends React.Component<{
+export class NotebookWorkspace extends JsxClassComponent<{
     /** 指定工作目录，默认使用 getNotebookWorkspaceDir() */
     workspaceDir?:string
-},{}>{
+}>{
     workspaceDir:string='';
     /** 当前浏览的目录 */
     currentDir:string='';
@@ -228,26 +127,69 @@ export class NotebookWorkspace extends React.Component<{
     selectedIndex=0;
     searching=false;
     searchInput=React.createRef<HTMLInputElement>();
-    /** 搜索内容缓存, key 由 mtime+size 组成 */
-    protected contentCache=new Map<string,{key:string,content:NotebookSearchContent}>();
     /** 搜索序号, 用于丢弃过期的异步搜索结果 */
     protected searchSerial=0;
     protected searchTimer:number|null=null;
+    /** 运行中的notebook, 来自workerinit的runningRunCodeContextForNotebookFile */
+    runningNotebooks=new Array<RunningNotebookInfo>();
+    runningNotebooksError?:string;
+    /** 外部notebook分组是否展开(默认折叠) */
+    externalNotebooksExpanded=false;
+    /** 窄屏(竖屏/移动端)布局: 主列表与运行面板改为上下堆叠, 由本窗口的宽高决定 */
+    narrowLayout=false;
+    rootRef=new ReactRefEx<HTMLDivElement>();
+    protected rootResizeObserver:ResizeObserver|null=null;
+    protected runningRefreshTimer:number|null=null;
 
-    constructor(props:any,ctx:any){
-        super(props,ctx);
-        this.setState({});
+    protected async _initialize(){
+        await super._initialize();
+        this.reactComponentLifecycleEvent.componentDidMount.setListener(__name__+'.NotebookWorkspace.mount',()=>{
+            this.setupRootSizeObserver();
+            this.startRunningNotebooksRefresh();
+            this.refresh().catch((err)=>log.warn('refresh notebook workspace failed',err));
+        });
+        this.reactComponentLifecycleEvent.componentWillUnmount.setListener(__name__+'.NotebookWorkspace.unmount',()=>{
+            this.teardownRootSizeObserver();
+            this.stopRunningNotebooksRefresh();
+            this.searchSerial++;
+            if(this.searchTimer!=null){
+                clearTimeout(this.searchTimer);
+                this.searchTimer=null;
+            }
+        });
     }
 
-    async componentDidMount(){
-        await this.refresh();
+    protected async setupRootSizeObserver(){
+        try{
+            let root=await this.rootRef.waitValid();
+            if(typeof ResizeObserver!=='undefined'){
+                this.rootResizeObserver=new ResizeObserver((entries)=>{
+                    let rect=entries[0]?.contentRect;
+                    if(rect!=undefined)this.updateLayoutFromSize(rect.width,rect.height);
+                });
+                this.rootResizeObserver.observe(root);
+            }else{
+                this.updateLayoutFromSize(root.offsetWidth,root.offsetHeight);
+            }
+        }catch(err:any){
+            throwIfAbortError(err);
+            log.warn('observe workspace size failed',err);
+        }
     }
 
-    componentWillUnmount(){
-        this.searchSerial++;
-        if(this.searchTimer!=null){
-            clearTimeout(this.searchTimer);
-            this.searchTimer=null;
+    protected teardownRootSizeObserver(){
+        if(this.rootResizeObserver!=null){
+            this.rootResizeObserver.disconnect();
+            this.rootResizeObserver=null;
+        }
+    }
+
+    /** 按本窗口的宽高决定布局: 宽度不足或高大于宽(竖屏)时堆叠显示 */
+    protected updateLayoutFromSize(width:number,height:number){
+        let narrow=width>0 && (width<720 || height>width);
+        if(narrow!==this.narrowLayout){
+            this.narrowLayout=narrow;
+            this.setState({});
         }
     }
 
@@ -261,7 +203,7 @@ export class NotebookWorkspace extends React.Component<{
             if(this.currentDir.length===0)this.currentDir=rootDir;
             let fs=await defaultServerFileSystem.get();
             //当前目录可能已被删除或不在workspace内，回退到根目录
-            if(!this.currentDir.startsWith(rootDir) || await fs.filetype(this.currentDir)!=='dir'){
+            if(!isPathInsideRoot(rootDir,this.currentDir) || await fs.filetype(this.currentDir)!=='dir'){
                 this.currentDir=rootDir;
             }
             this.items=await listWorkspaceItems(this.currentDir);
@@ -289,22 +231,6 @@ export class NotebookWorkspace extends React.Component<{
         }));
     }
 
-    protected async getNotebookSearchContent(entry:NotebookEntry){
-        let cacheKey=entry.mtime.getTime()+':'+entry.size;
-        let cached=this.contentCache.get(entry.path);
-        if(cached!=null && cached.key===cacheKey)return cached.content;
-        let fs=await defaultServerFileSystem.get();
-        let data:Uint8Array|null=null;
-        try{
-            data=await fs.readAll(entry.path);
-        }catch(err){
-            throwIfAbortError(err);
-        }
-        let content=data==null?{cells:[],other:''}:extractNotebookSearchContent(data);
-        this.contentCache.set(entry.path,{key:cacheKey,content});
-        return content;
-    }
-
     protected runSearchSoon(delayMs=200){
         if(this.searchTimer!=null)clearTimeout(this.searchTimer);
         this.searchTimer=setTimeout(()=>{
@@ -327,46 +253,95 @@ export class NotebookWorkspace extends React.Component<{
         }
         this.searching=true;
         this.setState({});
-        let notebooks=new Array<NotebookEntry>();
+        //以当前文件夹为根，在服务端完成文件遍历与关键字匹配，不访问当前文件夹以外的文件
+        let searchRoot=this.currentDir.length>0?this.currentDir:this.workspaceDir;
+        let matched=new Array<NotebookSearchResult>();
         try{
-            notebooks=await listAllNotebooks(this.workspaceDir);
-        }catch(err){
+            let serverModule=await notebookServerModule.get();
+            matched=await serverModule.searchNotebooks(searchRoot,this.searchQuery);
+        }catch(err:any){
             throwIfAbortError(err);
+            log.warn('server search notebook failed',err);
         }
         if(serial!==this.searchSerial)return;
-        let results=new Array<DisplayItem>();
-        for(let entry of notebooks){
-            let content:NotebookSearchContent={cells:[],other:''};
-            try{
-                content=await this.getNotebookSearchContent(entry);
-            }catch(err){
-                throwIfAbortError(err);
-            }
-            if(serial!==this.searchSerial)return;
-            let nameLower=entry.name.toLowerCase();
-            let contentLower=(content.other+'\n'+content.cells.join('\n')).toLowerCase();
-            //所有关键字都必须能在"文件名+内容"中出现
-            let combined=nameLower+'\n'+contentLower;
-            if(!terms.every(t1=>combined.includes(t1)))continue;
-            let cellIndex=findMatchingCellIndex(content.cells,terms);
-            let snippetText=cellIndex!=undefined?content.cells[cellIndex]:content.other;
-            results.push({
-                kind:'notebook',
-                name:entry.name,path:entry.path,size:entry.size,mtime:entry.mtime,
-                relPath:entry.relPath??entry.name,
-                nameMatched:terms.every(t1=>nameLower.includes(t1)),
-                snippet:makeSnippet(snippetText,terms),
-                cellIndex
-            });
-        }
-        if(serial!==this.searchSerial)return;
-        results.sort((a,b)=>Number(b.nameMatched)-Number(a.nameMatched) ||
-            b.mtime.getTime()-a.mtime.getTime() ||
-            a.relPath.localeCompare(b.relPath));
+        let results=matched.map(t1=>({
+            kind:'notebook' as const,
+            name:t1.name,path:t1.path,size:t1.size,mtime:new Date(t1.mtimeMs),
+            relPath:t1.relPath,nameMatched:t1.nameMatched,snippet:t1.snippet??null,
+            cellIndex:t1.cellIndex
+        }));
         this.searchResults=results;
         this.selectedIndex=0;
         this.searching=false;
         this.setState({});
+    }
+
+    protected startRunningNotebooksRefresh(){
+        this.refreshRunningNotebooks().catch((err)=>log.warn('refresh running notebook failed',err));
+        this.runningRefreshTimer=setInterval(()=>{
+            this.refreshRunningNotebooks().catch((err)=>log.warn('refresh running notebook failed',err));
+        },4000) as any;
+    }
+
+    protected stopRunningNotebooksRefresh(){
+        if(this.runningRefreshTimer!=null){
+            clearInterval(this.runningRefreshTimer);
+            this.runningRefreshTimer=null;
+        }
+    }
+
+    /** 运行中的notebook由serverSide.listRunningNotebooks在服务端查询 */
+    async refreshRunningNotebooks(){
+        try{
+            let serverModule=await notebookServerModule.get();
+            this.runningNotebooks=await serverModule.listRunningNotebooks();
+            this.runningNotebooksError=undefined;
+        }catch(err:any){
+            throwIfAbortError(err);
+            this.runningNotebooksError=err.message;
+        }
+        this.setState({});
+    }
+
+    /** 结束运行环境: 在目标CodeContext中执行_ENV.close(), 不关闭窗口 */
+    async closeRunningNotebook(info:RunningNotebookInfo){
+        try{
+            let ans=await confirm(`Close running environment of "${this.notebookDisplayName(info.path)}"?`);
+            if(ans!=='ok')return;
+            let serverModule=await notebookServerModule.get();
+            await serverModule.closeRunningNotebook(info.path);
+            await this.refreshRunningNotebooks();
+        }catch(err:any){
+            throwIfAbortError(err);
+            await alert([err.message,err.stack].join('\n'),'Error');
+        }
+    }
+
+    /** 按路径把运行中的notebook分为workspace内和外部两组 */
+    protected partitionRunningNotebooks(){
+        let workspace=new Array<RunningNotebookInfo>();
+        let external=new Array<RunningNotebookInfo>();
+        for(let info of this.runningNotebooks){
+            if(this.workspaceDir.length>0 && isPathInsideRoot(this.workspaceDir,info.path)){
+                workspace.push(info);
+            }else{
+                external.push(info);
+            }
+        }
+        return {workspace,external};
+    }
+
+    /** notebook路径的显示名(最后一段) */
+    protected notebookDisplayName(notebookPath:string){
+        return notebookPath.split(/[\\/]/).filter(t1=>t1.length>0).pop()??notebookPath;
+    }
+
+    /** 查找该notebook已打开的窗口(本模块打开的窗口记录在map中, 其他入口打开的窗口以路径作为标题) */
+    protected findNotebookWindow(notebookPath:string):NewWindowHandle|undefined{
+        let key=normalizePathKey(notebookPath);
+        let fromOpened=openedNotebookWindows.get(key);
+        if(fromOpened!=undefined)return fromOpened;
+        return NewWindowHandleLists.value.find(t1=>normalizePathKey(t1.title??'')===key);
     }
 
     protected onSearchInput(value:string){
@@ -420,11 +395,15 @@ export class NotebookWorkspace extends React.Component<{
             ev.preventDefault();
             this.searchInput.current?.focus();
             this.searchInput.current?.select();
+        }else if(ev.key==='F2'){
+            ev.preventDefault();
+            this.renameSelected();
         }
     }
 
     /** 进入目录(同时清空搜索, 回到浏览模式) */
     protected async enterDir(dirPath:string){
+        if(!isPathInsideRoot(this.workspaceDir,dirPath))return;
         this.currentDir=dirPath;
         this.searchQuery='';
         this.searchSerial++;
@@ -439,9 +418,9 @@ export class NotebookWorkspace extends React.Component<{
     }
 
     protected async gotoParentDir(){
-        if(this.currentDir===this.workspaceDir)return;
+        if(normalizePathKey(this.currentDir)===normalizePathKey(this.workspaceDir))return;
         let parent=path.join(this.currentDir,'..');
-        if(!parent.startsWith(this.workspaceDir))parent=this.workspaceDir;
+        if(!isPathInsideRoot(this.workspaceDir,parent))parent=this.workspaceDir;
         await this.enterDir(parent);
     }
 
@@ -474,15 +453,29 @@ export class NotebookWorkspace extends React.Component<{
         }
     }
 
-    async openNotebook(entry:NotebookEntry,cellIndex?:number){
+    protected renameSelected(){
+        let list=this.displayedItems();
+        if(list.length===0)return;
+        let index=Math.min(this.selectedIndex,list.length-1);
+        this.doRename(list[index]);
+    }
+
+    async openNotebook(entry:{name:string,path:string},cellIndex?:number){
         try{
             let rpc=await getPersistentRegistered(ServerHostWorker1RpcName);
             if(rpc==null){
                 await alert('RPC client "'+ServerHostWorker1RpcName+'" not found.');
                 return;
             }
-            await openNewWindow(<CodeMirrorNotebook contextRpc={rpc} notebookPath={entry.path} initialCellIndex={cellIndex}/>,
+            let handle=await openNewWindow(<CodeMirrorNotebook contextRpc={rpc} notebookPath={entry.path} initialCellIndex={cellIndex}/>,
                 {title:'Notebook: '+entry.name,layoutHint:__name__+'.openNotebook'});
+            let key=normalizePathKey(entry.path);
+            openedNotebookWindows.set(key,handle);
+            handle.waitClose().then(()=>{
+                if(openedNotebookWindows.get(key)===handle)openedNotebookWindows.delete(key);
+            });
+            this.setState({});
+            this.refreshRunningNotebooks().catch((err)=>log.warn('refresh running notebook failed',err));
         }catch(err:any){
             throwIfAbortError(err);
             await alert([err.message,err.stack].join('\n'),'Error');
@@ -562,13 +555,40 @@ export class NotebookWorkspace extends React.Component<{
         }
     }
 
-    async deleteNotebook(entry:NotebookEntry){
+    async deleteNotebook(entry:{name:string,path:string}){
         try{
             let ans=await confirm(`Delete notebook "${entry.name}" permanently?`);
             if(ans!=='ok')return;
             let fs=await defaultServerFileSystem.get();
             await fs.delete2(entry.path);
-            this.contentCache.delete(entry.path);
+            await this.refresh();
+        }catch(err:any){
+            throwIfAbortError(err);
+            await alert([err.message,err.stack].join('\n'),'Error');
+        }
+    }
+
+    /** 重命名当前项(notebook或文件夹)，只在原所在目录内改名，不移动位置 */
+    async doRename(item:DisplayItem){
+        try{
+            let isDir=item.kind==='dir';
+            let name=await this.askNewName(isDir?'Rename Folder':'Rename Notebook',
+                isDir?'Folder name:':'Notebook file name(.ijsnb):',item.name);
+            if(name==null)return;
+            name=name.trim().replace(/[\\/]+/g,'_');
+            if(name.length===0)return;
+            if(!isDir && !/\.ijsnb$/i.test(name))name+='.ijsnb';
+            if(name===item.name)return;
+            let parentDir=path.join(item.path,'..');
+            let targetPath=path.join(parentDir,name);
+            if(!isPathInsideRoot(this.workspaceDir,targetPath))return;
+            let fs=await defaultServerFileSystem.get();
+            //大小写不敏感的文件系统上，仅修改大小写时目标会"已存在"，此时允许重命名
+            if(normalizePathKey(targetPath)!==normalizePathKey(item.path) && await fs.filetype(targetPath)!=='none'){
+                await alert('"'+name+'" already exists.');
+                return;
+            }
+            await fs.rename(item.path,targetPath);
             await this.refresh();
         }catch(err:any){
             throwIfAbortError(err);
@@ -582,11 +602,6 @@ export class NotebookWorkspace extends React.Component<{
             if(ans!=='ok')return;
             let fs=await defaultServerFileSystem.get();
             await fs.delete2(item.path);
-            for(let key of Array.from(this.contentCache.keys())){
-                if(key===item.path || key.startsWith(item.path+'/') || key.startsWith(item.path+'\\')){
-                    this.contentCache.delete(key);
-                }
-            }
             await this.refresh();
         }catch(err:any){
             throwIfAbortError(err);
@@ -608,77 +623,199 @@ export class NotebookWorkspace extends React.Component<{
         return (size/1024/1024).toFixed(1)+' MB';
     }
 
+    /** 工具栏按钮: 按类型区分颜色(primary/secondary/neutral/danger) */
+    protected toolbarButton(label:string,onClick:()=>void,
+        opt?:{title?:string,kind?:'primary'|'secondary'|'neutral'|'danger',disabled?:boolean}){
+        let kind=opt?.kind??'neutral';
+        let palette={
+            primary:{background:'#2563eb',border:'1px solid #1d4ed8',color:'#ffffff'},
+            secondary:{background:'#dbeafe',border:'1px solid #93c5fd',color:'#1e40af'},
+            neutral:{background:'#ffffff',border:'1px solid #cbd5e1',color:'#334155'},
+            danger:{background:'#fee2e2',border:'1px solid #fca5a5',color:'#b91c1c'},
+        }[kind];
+        return <button type="button" title={opt?.title} disabled={opt?.disabled}
+            onClick={(ev)=>{ev.stopPropagation();onClick();}}
+            style={{...palette,padding:'3px 10px',borderRadius:'4px',fontSize:'12px',fontFamily:'inherit',
+                lineHeight:'18px',cursor:opt?.disabled?'default':'pointer',opacity:opt?.disabled?0.45:1}}>{label}</button>;
+    }
+
+    /** 行内操作按钮: 不同操作使用不同颜色(primary/neutral/danger) */
+    protected rowAction(label:string,onClick:()=>void,kind:'primary'|'neutral'|'danger'='primary'){
+        let palette={
+            primary:{color:'#1d4ed8',background:'#dbeafe',border:'1px solid #93c5fd'},
+            neutral:{color:'#475569',background:'#f1f5f9',border:'1px solid #cbd5e1'},
+            danger:{color:'#b91c1c',background:'#fee2e2',border:'1px solid #fca5a5'},
+        }[kind];
+        return <a href="javascript:;" onClick={(ev)=>{ev.stopPropagation();onClick();}}
+            style={{...palette,borderRadius:'3px',padding:'1px 8px',fontSize:'12px',
+                textDecoration:'none',whiteSpace:'nowrap'}}>{label}</a>;
+    }
+
     protected renderRow(item:DisplayItem,index:number){
         let selected=index===this.selectedIndex;
         let isDir=item.kind==='dir';
+        let relDirIndex=item.relPath.lastIndexOf('/');
+        let relDir=relDirIndex>=0?item.relPath.substring(0,relDirIndex):'';
         let rowStyle:React.CSSProperties={
-            padding:'4px 6px',borderBottom:'solid 1px #ddd',
-            backgroundColor:selected?'rgb(150,150,255)':'transparent'
+            display:'flex',flexDirection:'column',padding:'4px 6px',borderBottom:'solid 1px #e2e8f0',
+            backgroundColor:selected?'#dbeafe':'transparent',cursor:isDir?'pointer':'default'
         };
+        let typeBadge=isDir
+            ?<span style={{fontSize:'11px',color:'#92400e',background:'#fef3c7',border:'1px solid #fcd34d',borderRadius:'3px',padding:'0 4px'}}>DIR</span>
+            :<span style={{fontSize:'11px',color:'#1e40af',background:'#dbeafe',border:'1px solid #93c5fd',borderRadius:'3px',padding:'0 4px'}}>NB</span>;
         return <div key={item.path} style={rowStyle}
             onClick={()=>{this.selectedIndex=index;this.setState({});}}
             onDblClick={()=>isDir?this.enterDir(item.path):this.openNotebook(item,item.cellIndex)}>
-            <div style={{display:'flex',flexDirection:'row',gap:'10px',alignItems:'baseline'}}>
-                <span style={{fontWeight:'bold',wordBreak:'break-all'}}>{isDir?'[dir] ':''}{item.name}</span>
-                {item.nameMatched?<span style={{color:'grey'}}>[name]</span>:null}
-                {!isDir?<span style={{color:'grey'}}>{this.formatSize(item.size)}</span>:null}
-                <span style={{color:'grey'}}>{this.formatTime(item.mtime)}</span>
-                {item.relPath!==item.name?<span style={{color:'grey',wordBreak:'break-all'}}>{item.relPath}</span>:null}
+            <div style={{display:'flex',flexDirection:'row',gap:'8px',alignItems:'center',flexWrap:'wrap'}}>
+                {typeBadge}
+                <span style={{fontWeight:'bold',wordBreak:'break-all'}}>{item.name}</span>
+                {item.nameMatched?<span style={{color:'#64748b',fontSize:'12px'}}>[name]</span>:null}
+                {!isDir?<span style={{color:'#64748b',fontSize:'12px'}}>{this.formatSize(item.size)}</span>:null}
+                <span style={{color:'#64748b',fontSize:'12px'}}>{this.formatTime(item.mtime)}</span>
+                {relDir.length>0?<span style={{color:'#64748b',fontSize:'12px',wordBreak:'break-all'}}>in {relDir}</span>:null}
                 <span style={{flexGrow:1}}></span>
-                <a href="javascript:;" onClick={(ev)=>{ev.stopPropagation();isDir?this.enterDir(item.path):this.openNotebook(item,item.cellIndex);}}>{isDir?'Enter':'Open'}</a>
-                <a href="javascript:;" onClick={(ev)=>{ev.stopPropagation();isDir?this.deleteFolder(item):this.deleteNotebook(item);}}>Delete</a>
+                {this.rowAction(isDir?'Enter':'Open',()=>isDir?this.enterDir(item.path):this.openNotebook(item,item.cellIndex),'primary')}
+                {this.rowAction('Rename',()=>this.doRename(item),'neutral')}
+                {this.rowAction('Delete',()=>isDir?this.deleteFolder(item):this.deleteNotebook(item),'danger')}
             </div>
-            {!isDir && item.snippet!=null?<div style={{whiteSpace:'pre-wrap',color:'#444',fontFamily:'monospace',
+            {!isDir && item.snippet!=null?<div style={{whiteSpace:'pre-wrap',color:'#334155',fontFamily:'monospace',
                 fontSize:'12px',marginTop:'2px',wordBreak:'break-all'}}>
                 {item.snippet.map((part,partIndex)=>part.matched?<mark key={partIndex}>{part.text}</mark>:<span key={partIndex}>{part.text}</span>)}
             </div>:null}
         </div>;
     }
 
-    render():React.ComponentChild{
+    /** 打开一个已在运行的notebook(workerinit会复用现有运行环境) */
+    protected openRunningNotebook(info:RunningNotebookInfo){
+        this.openNotebook({name:this.notebookDisplayName(info.path),path:info.path});
+    }
+
+    protected renderRunningNotebook(info:RunningNotebookInfo){
+        let handle=this.findNotebookWindow(info.path);
+        return <div key={info.path} style={{display:'flex',flexDirection:'column',gap:'4px',padding:'5px 6px',
+            borderBottom:'solid 1px #e2e8f0'}}>
+            <div title={info.path} style={{display:'flex',flexDirection:'row',gap:'6px',alignItems:'center'}}>
+                <span style={{flexShrink:0,fontSize:'11px',color:'#1e40af',background:'#dbeafe',
+                    border:'1px solid #93c5fd',borderRadius:'3px',padding:'0 4px'}}>NB</span>
+                <span style={{wordBreak:'break-all',fontWeight:'bold'}}>{this.notebookDisplayName(info.path)}</span>
+            </div>
+            <div style={{display:'flex',flexDirection:'row',gap:'6px',alignItems:'center',flexWrap:'wrap'}}>
+                <span style={{color:'#64748b',fontSize:'11px'}}>running{handle!=undefined?' · window':''}</span>
+                <span style={{flexGrow:1}}></span>
+                {handle!=undefined?this.rowAction('Focus',()=>{handle!.activate().catch((err)=>log.warn('activate notebook window failed',err))},'primary')
+                    :this.rowAction('Open',()=>this.openRunningNotebook(info),'primary')}
+                {this.rowAction('Close',()=>this.closeRunningNotebook(info),'danger')}
+            </div>
+        </div>;
+    }
+
+    jsx():React.ComponentChild{
         let list=this.displayedItems();
         let segments=this.breadcrumbSegments();
-        return <div style={{width:'100%',height:'100%',display:'flex',flexDirection:'column',fontSize:'13px'}}
+        let noSelection=list.length===0;
+        let runningGroups=this.partitionRunningNotebooks();
+        let groupHeaderStyle:React.CSSProperties={padding:'3px 6px',fontSize:'11px',fontWeight:'bold',
+            color:'#475569',background:'#f1f5f9',borderBottom:'solid 1px #e2e8f0',
+            display:'flex',flexDirection:'row',alignItems:'center',gap:'4px'};
+        return <div ref={this.rootRef} style={{width:'100%',height:'100%',display:'flex',flexDirection:'column',fontSize:'13px'}}
             onKeyDown={(ev)=>this.onRootKeyDown(ev)}>
-            <div style={{flexShrink:0,padding:'4px 6px',display:'flex',flexDirection:'column',gap:'4px',
-                borderBottom:'solid 1px grey'}}>
-                <div style={{display:'flex',flexDirection:'row',gap:'12px',alignItems:'center'}}>
-                    <a href="javascript:;" onClick={()=>this.doNew()} title="New notebook(Ctrl+N)">New Notebook</a>
-                    <a href="javascript:;" onClick={()=>this.doNewFolder()} title="New folder(Ctrl+Shift+N)">New Folder</a>
-                    <a href="javascript:;" onClick={()=>this.refresh()}>Refresh</a>
-                    <a href="javascript:;" onClick={()=>this.openSelected()} title="Open selected">Open</a>
-                    <a href="javascript:;" onClick={()=>this.deleteSelected()} title="Delete selected">Delete</a>
+            <div style={{flexShrink:0,padding:'6px 8px',display:'flex',flexDirection:'column',gap:'6px',
+                borderBottom:'solid 1px #cbd5e1',background:'#f8fafc'}}>
+                <div style={{display:'flex',flexDirection:'row',gap:'8px',alignItems:'center',flexWrap:'wrap'}}>
+                    {this.toolbarButton('New Notebook',()=>this.doNew(),{title:'Create notebook in current folder (Ctrl+N)',kind:'primary'})}
+                    {this.toolbarButton('New Folder',()=>this.doNewFolder(),{title:'Create folder in current folder (Ctrl+Shift+N)',kind:'secondary'})}
+                    <span style={{width:'1px',height:'20px',background:'#cbd5e1'}}></span>
+                    {this.toolbarButton('Refresh',()=>this.refresh(),{title:'Reload current folder',kind:'neutral'})}
                     <span style={{flexGrow:1}}></span>
-                    <span style={{color:'grey',wordBreak:'break-all'}}>{this.currentDir}</span>
+                    {this.toolbarButton('Open',()=>this.openSelected(),{title:'Open selected item (Enter)',kind:'secondary',disabled:noSelection})}
+                    {this.toolbarButton('Rename',()=>this.renameSelected(),{title:'Rename selected item (F2)',kind:'neutral',disabled:noSelection})}
+                    {this.toolbarButton('Delete',()=>this.deleteSelected(),{title:'Delete selected item',kind:'danger',disabled:noSelection})}
                 </div>
-                <div style={{display:'flex',flexDirection:'row',gap:'4px',alignItems:'center',flexWrap:'wrap'}}>
-                    {this.currentDir!==this.workspaceDir?<a href="javascript:;" onClick={()=>this.gotoParentDir()}>Up</a>:null}
-                    <a href="javascript:;" onClick={()=>this.enterDir(this.workspaceDir)}>workspace</a>
+                <div style={{display:'flex',flexDirection:'row',gap:'6px',alignItems:'center',flexWrap:'wrap',fontSize:'12px'}}>
+                    {normalizePathKey(this.currentDir)!==normalizePathKey(this.workspaceDir)
+                        ?this.toolbarButton('Up',()=>this.gotoParentDir(),{title:'Go to parent folder',kind:'neutral'}):null}
+                    <a href="javascript:;" onClick={()=>this.enterDir(this.workspaceDir)}
+                        style={{color:'#334155',textDecoration:'none',fontWeight:'bold'}}>workspace</a>
                     {segments.map((seg,index)=>{
                         let target=path.join(this.workspaceDir,segments.slice(0,index+1).join('/'));
-                        return <span key={target} style={{color:'grey'}}>/ <a href="javascript:;" onClick={()=>this.enterDir(target)}>{seg}</a></span>;
+                        let last=index===segments.length-1;
+                        return <span key={target} style={{color:'#94a3b8'}}>/&nbsp;<a href="javascript:;"
+                            onClick={()=>this.enterDir(target)}
+                            style={{color:last?'#1e293b':'#1d4ed8',textDecoration:last?'none':'underline',
+                                fontWeight:last?'bold':'normal'}}>{seg}</a></span>;
                     })}
+                    <span style={{flexGrow:1}}></span>
+                    <span style={{color:'#94a3b8',wordBreak:'break-all'}}>{this.currentDir}</span>
                 </div>
                 <div style={{display:'flex',flexDirection:'row',gap:'6px',alignItems:'center'}}>
-                    <input ref={this.searchInput} type="text" placeholder="Search all notebooks (name and content)..."
+                    <input ref={this.searchInput} type="text" placeholder="Search current folder and subfolders (name and content)..."
                         value={this.searchQuery}
-                        style={{flexGrow:1,minWidth:'240px',fontFamily:'monospace'}}
+                        style={{flexGrow:1,minWidth:this.narrowLayout?'0px':'240px',fontFamily:'monospace',padding:'3px 6px',
+                            border:'1px solid #cbd5e1',borderRadius:'4px',outline:'none'}}
                         onInput={(ev)=>this.onSearchInput((ev.target as HTMLInputElement).value)}
                         onKeyDown={(ev)=>this.onSearchKeyDown(ev)}/>
-                    <span style={{color:'grey',minWidth:'110px',textAlign:'right'}}>
+                    <span style={{color:'#64748b',minWidth:'110px',textAlign:'right'}}>
                         {this.searching?'searching...':(this.searchResults!=null
                             ?`${this.searchResults.length} matched`:`${this.items.length} items`)}
                     </span>
                 </div>
                 {this.error!=undefined?<pre style={{color:'red',whiteSpace:'pre-wrap',margin:0}}>{this.error}</pre>:null}
             </div>
-            <div style={{flexGrow:1,flexShrink:1,minHeight:0,overflow:'auto'}}>
-                {this.loading?<div style={{padding:'6px'}}>Loading...</div>:null}
-                {!this.loading && list.length===0
-                    ?<div style={{padding:'6px',color:'grey'}}>{this.searchResults!=null
-                        ?'No notebook matched.':'This folder is empty. Click "New Notebook" or "New Folder".'}</div>
-                    :null}
-                {list.map((item,index)=>this.renderRow(item,index))}
+            <div style={{flexGrow:1,flexShrink:1,minHeight:0,display:'flex',
+                flexDirection:this.narrowLayout?'column':'row'}}>
+                <div style={{flexGrow:1,flexShrink:1,minWidth:0,minHeight:0,overflow:'auto'}}>
+                    {this.loading?<div style={{padding:'6px'}}>Loading...</div>:null}
+                    {!this.loading && list.length===0
+                        ?<div style={{padding:'6px',color:'grey'}}>{this.searchResults!=null
+                            ?`No notebook matched in "${this.currentDir.split(/[\\/]/).pop()??''}".`
+                            :'This folder is empty. Click "New Notebook" or "New Folder".'}</div>
+                        :null}
+                    {list.map((item,index)=>this.renderRow(item,index))}
+                </div>
+                <div style={this.narrowLayout
+                    ?{flexShrink:0,width:'100%',maxHeight:'40%',minHeight:'120px',display:'flex',flexDirection:'column',
+                        borderTop:'solid 1px #cbd5e1',background:'#f8fafc'}
+                    :{flexShrink:0,width:'220px',display:'flex',flexDirection:'column',
+                        borderLeft:'solid 1px #cbd5e1',background:'#f8fafc'}}>
+                    <div style={{flexShrink:0,padding:'5px 6px',fontWeight:'bold',borderBottom:'solid 1px #e2e8f0',
+                        display:'flex',flexDirection:'row',alignItems:'center',gap:'6px'}}>
+                        <span>Running Notebooks</span>
+                        <span style={{color:'#64748b',fontWeight:'normal'}}>({this.runningNotebooks.length})</span>
+                        <span style={{flexGrow:1}}></span>
+                        {this.toolbarButton('Refresh',()=>{this.refreshRunningNotebooks()},
+                            {title:'Reload running notebook list',kind:'neutral'})}
+                    </div>
+                    {this.runningNotebooksError!=undefined
+                        ?<div style={{padding:'4px 6px',color:'#b91c1c',fontSize:'11px',wordBreak:'break-all'}}>{this.runningNotebooksError}</div>
+                        :null}
+                    <div style={{flexGrow:1,flexShrink:1,minHeight:0,overflow:'auto'}}>
+                        {this.runningNotebooks.length===0
+                            ?<div style={{padding:'6px',color:'grey'}}>No running notebook.</div>
+                            :null}
+                        {runningGroups.workspace.length>0
+                            ?<div>
+                                <div style={groupHeaderStyle}>
+                                    <span>Workspace ({runningGroups.workspace.length})</span>
+                                </div>
+                                {runningGroups.workspace.map((info)=>this.renderRunningNotebook(info))}
+                            </div>
+                            :null}
+                        {runningGroups.external.length>0
+                            ?<div>
+                                <div style={{...groupHeaderStyle,cursor:'pointer'}} title="Toggle external notebooks"
+                                    onClick={()=>{this.externalNotebooksExpanded=!this.externalNotebooksExpanded;this.setState({});}}>
+                                    <span style={{width:'10px',display:'inline-block'}}>
+                                        {this.externalNotebooksExpanded?'▾':'▸'}
+                                    </span>
+                                    <span>External ({runningGroups.external.length})</span>
+                                </div>
+                                {this.externalNotebooksExpanded
+                                    ?runningGroups.external.map((info)=>this.renderRunningNotebook(info))
+                                    :null}
+                            </div>
+                            :null}
+                    </div>
+                </div>
             </div>
         </div>;
     }

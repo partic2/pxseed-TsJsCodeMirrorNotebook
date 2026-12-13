@@ -416,6 +416,72 @@ externalLiteralTypeRegistry.set('DefaultSimpleFileSystemPath', {
     }
 });
 
+const pxseedModuleFileExtensions = ['.ts', '.tsx', '.js', '.jsx'];
+
+/**
+ * PxseedModuleName：pxseed 模块 ID 补全（source 下的相对路径去扩展名，
+ * 如 `partic2/jsutils1/base`、`demo/webui`）。
+ *
+ * 与 import 说明符补全的区别：这里要直接补出完整模块 ID，所以目录和源文件都列出。
+ *  - 目录补成 `xxx/` 结尾，选中后可继续补全下一级（label 即完整模块 ID 前缀）
+ *  - 源文件去掉 .ts/.tsx/.js/.jsx 扩展名后即为模块 ID
+ *  - `.d.ts` 跳过（与同名 .ts 的模块 ID 相同）
+ *  - 只列举目录，不读取文件内容
+ */
+externalLiteralTypeRegistry.set('PxseedModuleName', {
+    async getAutocompletion({ node, pos, tsserver }) {
+        if (!defaultFileSystem) return [];
+        const baseDir = tsserver.env?.pxseedLibBaseDir;
+        if (!baseDir) return [];
+
+        const sourceFile = node.getSourceFile();
+        const contentStart = node.getStart() + 1;
+        const stringEnd = node.getEnd() - 1;
+        // 钳制光标到字面量内部，避免落在引号外
+        const cursorPos = Math.max(contentStart, Math.min(pos, stringEnd));
+        const partialPath = sourceFile.text
+            .slice(contentStart, cursorPos)
+            .replace(/\\/g, '/');
+
+        const lastSep = partialPath.lastIndexOf('/');
+        const dirPart = lastSep >= 0 ? partialPath.slice(0, lastSep + 1) : '';
+        const prefix = (lastSep >= 0 ? partialPath.slice(lastSep + 1) : partialPath).toLowerCase();
+
+        const dirToList = dirPart === '' ? baseDir : baseDir + '/' + dirPart;
+        let list: Array<{ name: string; type: 'dir' | 'file' }>;
+        try {
+            list = await defaultFileSystem.listdir(dirToList);
+        } catch (e) {
+            log.warn('PxseedModuleName listdir failed', dirToList, e);
+            return [];
+        }
+
+        const entries: Array<{ label: string; kind: string }> = [];
+        const seen = new Set<string>();
+        for (const item of list) {
+            const lowerName = item.name.toLowerCase();
+            if (prefix && !lowerName.startsWith(prefix)) continue;
+            if (item.type === 'dir') {
+                const label = dirPart + item.name ;
+                if (seen.has(label)) continue;
+                seen.add(label);
+                entries.push({ label, kind: 'directory' });
+            } else {
+                const ext = pxseedModuleFileExtensions.find((t1) => lowerName.endsWith(t1));
+                if (ext == undefined || lowerName.endsWith('.d.ts')) continue;
+                const label = dirPart + item.name.slice(0, -ext.length);
+                if (seen.has(label)) continue;
+                seen.add(label);
+                entries.push({ label, kind: 'module' });
+            }
+        }
+        entries.sort((a, b) =>
+            Number(a.kind !== 'directory') - Number(b.kind !== 'directory') ||
+            (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+        return entries;
+    },
+});
+
 // ============================================================
 // TsServerWorker
 // ============================================================
