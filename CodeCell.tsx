@@ -159,12 +159,8 @@ export class TypescriptNotebookControl{
     }
 }
 
-export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCodemirrorEditor<P&Partial<Pick<NotebookCellTypescriptCodemirrorEditor,'notebookControl'|'onAutoImport'>>>{
+export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCodemirrorEditor<P&Partial<Pick<NotebookCellTypescriptCodemirrorEditor,'notebookControl'>>>{
     __notebookControl:TypescriptNotebookControl|undefined;
-    /** 自动import代码被应用到cell后回调, 用于在实际运行环境中执行这些import语句 */
-    onAutoImport?:(code:string)=>void;
-    /** 正在解析/应用自动import的任务; 运行cell前需等待它完成, 否则符号可能还未进入运行环境 */
-    pendingAutoImport:Promise<void>|null=null;
     set notebookControl(v:TypescriptNotebookControl|undefined){
         this.__notebookControl=v;
         if(v!=undefined){
@@ -236,31 +232,8 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                 currOffset += cellLen;
             }
         }
-        // 自动import需要在代码运行环境中执行, 否则符号只在类型层面存在。
-        // 注意1: 自动import可能是对已有import声明的局部修改(如追加specifier), 不是完整的import语句。
-        // 注意2: 若notebook中已存在同模块的import, TS会把符号追加到那个import上(可能在任意cell),
-        //        所以这里扫描所有cell而不仅是head cell。
-        this.syncNotebookImportsToCodeContext();
     }
 
-    /** 把所有cell中的import声明同步到代码运行环境执行 */
-    protected syncNotebookImportsToCodeContext() {
-        if (this.onAutoImport == null) return;
-        const nc = this.notebookControl;
-        if (nc == null) return;
-        for (const cell of nc.cells) {
-            let text: string | null = null;
-            if (cell.plainText != null) {
-                text = cell.plainText.text;
-            } else if (cell.editor != null) {
-                text = cell.editor.codemirrorEditorView?.state.doc.toString() ?? null;
-            }
-            if (text == null) continue;
-            for (const importCode of collectImportStatements(text)) {
-                this.onAutoImport(importCode);
-            }
-        }
-    }
 
     /** 懒解析自动 import 的 codeActions 并应用（apply 内部调用，fire-and-forget） */
     private async resolveAndApplyAutoImport(
@@ -281,12 +254,6 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
             });
             if (codeActions && codeActions.length > 0) {
                 this.applyCodeActions(codeActions);
-            } else if (source != undefined && this.onAutoImport != null
-                && /^[A-Za-z_$][\w$]*$/.test(entryName)) {
-                // 拿不到codeAction时, 按补全项直接构造import在运行环境执行
-                this.onAutoImport(kind === 'module'
-                    ? `import * as ${entryName} from ${JSON.stringify(source)};`
-                    : `import { ${entryName} } from ${JSON.stringify(source)};`);
             }
         } catch (e) {
             log.warn('resolveAndApplyAutoImport failed', e);
@@ -327,10 +294,6 @@ export class NotebookCellTypescriptCodemirrorEditor<P={}> extends TypescriptCode
                         let task = self.resolveAndApplyAutoImport(
                             originalPos, t1.label, t1.source, t1.data, String(t1.kind),
                         );
-                        //只有开启自动import运行时, 运行cell前才需要等待它完成
-                        if (self.onAutoImport != null) {
-                            self.pendingAutoImport = task;
-                        }
                     }
                 };
 
@@ -408,10 +371,6 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         return this.refCodeMirrorInputEditor.current?.containerDiv.current?.innerHTML??null;
     }
     override async runCode(){
-        //先等待自动import同步到运行环境, 否则刚补全的符号在运行时可能还未定义
-        try{
-            await Promise.race([this.refCodeMirrorInputEditor.current?.pendingAutoImport,sleep(3000)]);
-        }catch(e){}
         await super.runCode();
     }
     /** 把自动import得到的代码交给代码运行环境执行, 使符号在运行时立即可用 */
@@ -538,7 +497,6 @@ export class CodeMirrorCodeCell<Props={}> extends CodeCell<Props&Partial<Pick<Co
         }
         return <NotebookCellTypescriptCodemirrorEditor ref={this.refCodeMirrorInputEditor}
             divStyle={editorStyle}
-            onAutoImport={this.autoRunImport===true?((code)=>this.runAutoImportCode(code)):undefined}
             onGotoDefinitionOpenView={(def)=>this.onGotoDefinitionOpenView?.(def)}/>
     }
     async setAsEditTarget(){
