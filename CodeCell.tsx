@@ -50,7 +50,7 @@ function countBracket(s:string){
 }
 
 /** 从文本中提取import声明(支持跨行的import语句)，用于把自动import同步到运行环境 */
-function collectImportStatements(text:string){
+function collectImportStatements(text:string,includeTypeImports=false){
     let result=new Array<string>();
     let current:string|null=null;
     for(let line of text.split('\n')){
@@ -63,7 +63,7 @@ function collectImportStatements(text:string){
         let trimmed=current.trim();
         //语句结束: 分号结尾 / from 'xxx' 结尾 / 副作用import
         if(/;\s*$/.test(trimmed) || /from\s+['"][^'"]*['"]\s*$/.test(trimmed) || /^import\s+['"][^'"]*['"]\s*$/.test(trimmed)){
-            if(!/^import\s+type\s/.test(trimmed))result.push(trimmed);
+            if(includeTypeImports || !/^import\s+type\s/.test(trimmed))result.push(trimmed);
             current=null;
         }
     }
@@ -578,7 +578,21 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
     }
     async changeHeadCell(content:string){
         await this.initialized.get()
-        this.headCell.setText(content+'\n');
+        this.headCell.setText(this.keepAutoImportsInHeadCell(content)+'\n');
+    }
+    /**
+     * 头部声明区按 typeDecl 重建时，保留语言服务自动 import 注入的语句。
+     * 这些语句不属于 typeDecl(不会出现在 getNotebookEnvAllTypeDecl 里)，但会被各 cell 的类型检查依赖。
+     */
+    protected keepAutoImportsInHeadCell(declText:string){
+        let known=collectImportStatements(declText,true);
+        let extras=new Array<string>();
+        for(let t1 of collectImportStatements(this.headCell.text,true)){
+            if(known.includes(t1)||extras.includes(t1))continue;
+            extras.push(t1);
+        }
+        if(extras.length==0)return declText;
+        return (declText.length>0?declText+'\n\n':'')+extras.join('\n');
     }
     /** 从 jsnotebook.extra[__name__] 读取折叠状态 */
     protected async loadCollapsedCells(){

@@ -6,7 +6,75 @@ import { defaultTypescriptLanguageServiec } from "./serverSide";
 
 let __name__=requirejs.getLocalRequireModule(require);
 
+/** 已覆盖 import2env 的函数，避免重复覆盖 */
+let import2envOverridden=new WeakSet<Function>();
 
+/** 从已有声明片段中收集已被占用的顶层名字，避免 import2env 生成重复声明 */
+function collectDeclaredNames(decls:Array<{uid:string,decl:string}>):Set<string>{
+    let names=new Set<string>();
+    for(let {decl} of decls){
+        let found:RegExpExecArray|null;
+        let keywordPattern=/(?:declare\s+(?:let|var|const|function|class|enum)|interface|type|class|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+        while((found=keywordPattern.exec(decl))!=null){
+            names.add(found[1]);
+        }
+        let importPattern=/import\s+(?:type\s+)?(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*,?\s*)?(?:\{([^}]*)\}|\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?\s*from/g;
+        while((found=importPattern.exec(decl))!=null){
+            if(found[1]!=undefined)names.add(found[1]);
+            if(found[3]!=undefined)names.add(found[3]);
+            for(let part of (found[2]??'').split(',')){
+                let local=part.trim().split(/\s+as\s+/).at(-1)?.trim();
+                if(local!=null && local.length>0)names.add(local);
+            }
+        }
+    }
+    return names;
+}
+
+/** 为 import2env 引入的模块写入类型声明(与已有声明重名的导出会跳过) */
+function addImport2envTypeDecl(nbexp:any,moduleName:string,exportNames:string[]){
+    if(exportNames.length==0)return;
+    let uid=__name__+'.import2env.'+moduleName;
+    let declared=collectDeclaredNames(
+        (nbexp.typeDecl.getAll() as Array<{uid:string,decl:string}>).filter(t1=>t1.uid!==uid)
+    );
+    let importNames=exportNames.filter(t1=>!declared.has(t1));
+    if(importNames.length==0)return;
+    nbexp.typeDecl.add({
+        uid,
+        decl:`// import2env: ${moduleName}\nimport { ${importNames.join(', ')} } from ${JSON.stringify(moduleName)};`
+    });
+}
+
+/**
+ * 覆盖 import2env：除了把模块导出复制进 _ENV，还向 typeDecl 补一条类型声明。
+ * 模块导出字段由运行时 import 返回值的键枚举得到，值的类型则由语言服务按模块源码解析。
+ */
+function installImport2envOverride(_ENV:any){
+    let nbexp=_ENV?.jsnotebook?.[__name__];
+    if(nbexp==undefined)return;
+    let previous=_ENV.import2env;
+    if(typeof previous!=='function' || import2envOverridden.has(previous))return;
+    let overridden=async function(moduleName:string){
+        let mod=await import(moduleName);
+        let exportNames=new Array<string>();
+        for(let [k1,v1] of Object.entries(mod)){
+            _ENV[k1]=v1;
+            //'default' 无法按名字 import；非标识符(如 'export=')也无法声明
+            if(k1!=='default' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k1))exportNames.push(k1);
+        }
+        try{
+            addImport2envTypeDecl(nbexp,moduleName,exportNames);
+        }catch(err){}
+    };
+    //保留挂在原函数上的其他能力(如 import2env 的参数补全)
+    for(let k1 of Reflect.ownKeys(previous)){
+        if(k1==='length'||k1==='name'||k1==='prototype')continue;
+        try{Object.defineProperty(overridden,k1,Object.getOwnPropertyDescriptor(previous,k1)!)}catch(err){}
+    }
+    import2envOverridden.add(overridden);
+    _ENV.import2env=overridden;
+}
 
 export async function initNotebookCodeEnv(_ENV?:any){
     if(_ENV==undefined){
@@ -36,8 +104,11 @@ export async function initNotebookCodeEnv(_ENV?:any){
                 __decl:new Map<string,{uid:string,decl:string}>(),
                 add(a:{uid?:string,decl:string}){
                     let b={uid:a.uid??GenerateRandomString(),decl:a.decl}
+                    let prev=this.__decl.get(b.uid);
                     this.__decl.set(b.uid,b);
-                    _ENV.event.dispatchEvent(new CodeContextEvent(__name__+'.declChange'));
+                    if(prev==null || prev.decl!==b.decl){
+                        _ENV.event.dispatchEvent(new CodeContextEvent(__name__+'.declChange'));
+                    }
                     return b.uid;
                 },
                 del(uid:string){
@@ -64,6 +135,8 @@ declare let tasks: Record<string, Task>;
 type __tsnb_DefaultSimpleFileSystemPath = '@@ExternalLiteralMagicMark@@DefaultSimpleFileSystemPath' | (string & {});
 // pxseed 模块 ID（如 partic2/jsutils1/base），补全时按 source 目录列举模块
 type __tsnb_PxseedModuleName = '@@ExternalLiteralMagicMark@@PxseedModuleName' | (string & {});
+// import2env: 将模块的所有导出引入 _ENV(值在运行时复制，类型由语言服务补全)
+declare function import2env(moduleName: __tsnb_PxseedModuleName): Promise<void>;
 
 // 仿照 SimpleFileSystem 接口，但 path 参数用魔术字面量标注
 interface __type__SimpleFileSystem {
@@ -119,6 +192,7 @@ declare let fs:__type__ENV_fs;
 
 `})
     }
+    installImport2envOverride(_ENV);
 }
 
 
