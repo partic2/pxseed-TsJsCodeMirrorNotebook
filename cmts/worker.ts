@@ -165,8 +165,26 @@ class NodeLanguageServerEnvironment {
             this.sys = tsImpl.sys;
         }
         this.pxseedLibBaseDir = path.join(getSimpleFileSysteNormalizedWWWRoot(), '..', 'source');
+        //npm 依赖与 @types 位于 npmdeps/node_modules，与源码一起参与模块解析
+        let npmdepsDir = path.join(getSimpleFileSysteNormalizedWWWRoot(), '..', 'npmdeps', 'node_modules');
         if (this.compileSetting.paths!['*'] == undefined) {
             this.compileSetting.paths!['*'] = [this.pxseedLibBaseDir + '/*'];
+        }
+        if (!this.compileSetting.paths!['*'].includes(npmdepsDir + '/*')) {
+            this.compileSetting.paths!['*'].push(npmdepsDir + '/*');
+        }
+        //与 tsconfig.base.json 对齐: node 解析 + npmdeps 下的 @types 全局类型
+        if (this.compileSetting.moduleResolution == undefined) {
+            this.compileSetting.moduleResolution = tsImpl.ModuleResolutionKind.Node10;
+        }
+        if (this.compileSetting.typeRoots == undefined) {
+            this.compileSetting.typeRoots = [path.join(npmdepsDir, '@types')];
+        }
+        if (this.compileSetting.skipLibCheck == undefined) {
+            this.compileSetting.skipLibCheck = true;
+        }
+        if (this.compileSetting.allowSyntheticDefaultImports == undefined) {
+            this.compileSetting.allowSyntheticDefaultImports = true;
         }
         let typesDir=path.join(this.pxseedLibBaseDir,'partic2','prebuiltTypescript5d8','types');
         this.compileSetting.lib=this.compileSetting.lib!.map(t1=>path.join(typesDir,t1));
@@ -202,6 +220,13 @@ class NodeLanguageServerEnvironment {
             readFile: this.sys.readFile,
             readDirectory: (...argv: any[]) => {
                 return (this.sys.readDirectory as any)(...argv);
+            },
+            //语言服务据此枚举 typeRoots 下的 @types(首次未加载时返回空, 由重试循环补齐)
+            directoryExists: (dirName) => {
+                return this.sys.directoryExists?.(dirName) ?? false;
+            },
+            getDirectories: (dirName) => {
+                return this.sys.getDirectories?.(dirName) ?? [];
             }
         };
         this.languageService = createAsyncProxy(tsImpl.createLanguageService(this.lsHost), async (fn, thisArg, args) => {
