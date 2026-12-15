@@ -140,12 +140,23 @@ class NodeLanguageServerEnvironment {
     pxseedLibBaseDir = '';
     sys!: ts.System;
     vfs?: AsyncMemorySystem
+    /** 置位后TS会重新解析模块(用于VFS异步加载完成后纠正冷启动时的"找不到模块") */
+    moduleResolutionInvalidated = false;
+    /** VFS在语言服务调用期间加载出新文件/目录的次数，用于判断是否需要重新解析模块 */
+    fsChangedSerial = 0;
+
+    /** 强制下一次创建program时重新解析所有模块引用 */
+    invalidateModuleResolution() {
+        this.moduleResolutionInvalidated = true;
+        this.projectVersion++;
+    }
 
     async waitPending(): Promise<{ fileSystemChanged: boolean }> {
         if (this.vfs != undefined) {
             if (this.vfs.pending.length > 0) {
                 await this.vfs.waitPending();
                 this.projectVersion++;
+                this.fsChangedSerial++;
                 return { fileSystemChanged: true };
             }
         }
@@ -229,6 +240,9 @@ class NodeLanguageServerEnvironment {
                 return this.sys.getDirectories?.(dirName) ?? [];
             }
         };
+        //TS内部会调用host.hasInvalidatedResolutions判断能否复用旧的模块解析结果。
+        //VFS是异步加载的，冷启动时首次解析可能得到"找不到模块"的负缓存，这里支持主动失效。
+        (this.lsHost as any).hasInvalidatedResolutions = () => this.moduleResolutionInvalidated;
         this.languageService = createAsyncProxy(tsImpl.createLanguageService(this.lsHost), async (fn, thisArg, args) => {
             let result = undefined;
             do {
@@ -657,13 +671,32 @@ export class TsServerWorker {
         const exists = await env.getSourceFile(path);
         if (!exists) return [];
 
-        const syntaticDiagnostics = await env.languageService!.getSyntacticDiagnostics(path);
-        const semanticDiagnostics = await env.languageService!.getSemanticDiagnostics(path);
+        const computeDiagnostics = async () => {
+            const syntaticDiagnostics = await env.languageService!.getSyntacticDiagnostics(path);
+            const semanticDiagnostics = await env.languageService!.getSemanticDiagnostics(path);
+            return [...syntaticDiagnostics, ...semanticDiagnostics].filter(
+                (diagnostic): diagnostic is ts.DiagnosticWithLocation =>
+                    isDiagnosticWithLocation(diagnostic),
+            );
+        };
 
-        let diagnostics = [...syntaticDiagnostics, ...semanticDiagnostics].filter(
-            (diagnostic): diagnostic is ts.DiagnosticWithLocation =>
-                isDiagnosticWithLocation(diagnostic),
-        );
+        const fsSerialBefore = env.fsChangedSerial;
+        let diagnostics = await computeDiagnostics();
+        //两种情况需要重新解析模块后再算一次:
+        //1. 出现"找不到模块"(TS2307/2306): 冷启动时VFS还没加载完npm依赖;
+        //2. 诊断期间VFS又异步加载了新文件/目录: 传递依赖(例如playwright的
+        //   index.d.ts里 `export * from 'playwright-core'`)可能被缓存成解析失败,
+        //   受skipLibCheck影响不会报2307, 只表现为模块成员为空、代码补全失效。
+        if (diagnostics.some(t1 => t1.code === 2307 || t1.code === 2306) ||
+            env.fsChangedSerial !== fsSerialBefore) {
+            await env.vfs?.waitPending();
+            env.invalidateModuleResolution();
+            try {
+                diagnostics = await computeDiagnostics();
+            } finally {
+                env.moduleResolutionInvalidated = false;
+            }
+        }
 
         if (range != undefined) {
             diagnostics = diagnostics.filter(t1 => t1.start >= range[0] && t1.start <= range[1]);
@@ -672,7 +705,27 @@ export class TsServerWorker {
         return diagnostics.map(convertTSDiagnosticToCM);
     }
 
-    async getAutocompletion({ uri, pos, explicit }: { uri: string; pos: number, explicit: boolean }) {
+    async getAutocompletion(args: { uri: string; pos: number, explicit: boolean }) {
+        const env = this.env;
+        if (!env) return null;
+        const fsSerialBefore = env.fsChangedSerial;
+        let result = await this.computeAutocompletion(args);
+        //冷启动时模块可能还没解析出成员(例如playwright经playwright-core间接导出),
+        //表现为补全为空。等异步VFS加载完并强制重新解析模块后再请求一次。
+        if ((result == null || result.entries.length === 0) &&
+            env.fsChangedSerial !== fsSerialBefore) {
+            await env.vfs?.waitPending();
+            env.invalidateModuleResolution();
+            try {
+                result = await this.computeAutocompletion(args);
+            } finally {
+                env.moduleResolutionInvalidated = false;
+            }
+        }
+        return result;
+    }
+
+    protected async computeAutocompletion({ uri, pos, explicit }: { uri: string; pos: number, explicit: boolean }) {
         const path = this.convertUriToPath(uri);
         const env = this.env;
         if (!env) return null;
