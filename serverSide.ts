@@ -207,11 +207,13 @@ let searchContentCache=new Map<string,{key:string,content:NotebookSearchContent}
 
 /**
  * 以 rootDir 为根(包含子目录, 不访问根目录以外的文件)搜索 notebook 文件名与内容。
+ * options.searchContent=false 时仅匹配文件名，不读取文件内容。
  * 所有文件读取和文本匹配都在服务端完成，只返回匹配结果。
  */
-export async function searchNotebooks(rootDir:string,query:string):Promise<NotebookSearchResult[]>{
+export async function searchNotebooks(rootDir:string,query:string,options?:{searchContent?:boolean}):Promise<NotebookSearchResult[]>{
     await ensureDefaultFileSystem();
     let fs=defaultFileSystem!;
+    let searchContent=options?.searchContent??true;
     let terms=query.toLowerCase().split(/\s+/).filter(t1=>t1.length>0);
     let results=new Array<NotebookSearchResult>();
     if(terms.length===0)return results;
@@ -247,6 +249,16 @@ export async function searchNotebooks(rootDir:string,query:string):Promise<Noteb
             }catch(err){
                 continue;
             }
+            let nameLower=child.name.toLowerCase();
+            if(!searchContent){
+                //仅按文件名匹配，不读取内容
+                if(!terms.every(t1=>nameLower.includes(t1)))continue;
+                results.push({
+                    name:child.name,path:childPath,size,mtimeMs,relPath,
+                    nameMatched:true,snippet:null
+                });
+                continue;
+            }
             let cacheKey=mtimeMs+':'+size;
             let cached=searchContentCache.get(childPath);
             let content:NotebookSearchContent;
@@ -263,7 +275,6 @@ export async function searchNotebooks(rootDir:string,query:string):Promise<Noteb
                 content=extractNotebookSearchContent(data);
                 searchContentCache.set(childPath,{key:cacheKey,content});
             }
-            let nameLower=child.name.toLowerCase();
             let contentLower=(content.other+'\n'+content.cells.join('\n')).toLowerCase();
             //所有关键字都必须能在"文件名+内容"中出现
             if(!terms.every(t1=>(nameLower+'\n'+contentLower).includes(t1)))continue;

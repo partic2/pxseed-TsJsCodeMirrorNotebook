@@ -11,7 +11,7 @@
             "name": "typescript"
         }
     ],
-    "description": "",
+    "description": "CodeMirror-based TypeScript/JavaScript notebook with language-server-backed editing, inline type declarations, workspace browser, TypeScript code file viewer, and simple REPL.",
     "extra": {
         "partic2/packageManager/registry": {
             "webui": {

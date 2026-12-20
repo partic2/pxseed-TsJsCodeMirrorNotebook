@@ -122,6 +122,8 @@ export class NotebookWorkspace extends JsxClassComponent<{
     loading=true;
     error?:string;
     searchQuery='';
+    /** 搜索时是否同时匹配文件内容(默认包含内容，关闭后仅匹配文件名) */
+    searchContent=true;
     /** 搜索状态: null 表示未搜索(展示当前目录) */
     searchResults:DisplayItem[]|null=null;
     selectedIndex=0;
@@ -258,7 +260,7 @@ export class NotebookWorkspace extends JsxClassComponent<{
         let matched=new Array<NotebookSearchResult>();
         try{
             let serverModule=await notebookServerModule.get();
-            matched=await serverModule.searchNotebooks(searchRoot,this.searchQuery);
+            matched=await serverModule.searchNotebooks(searchRoot,this.searchQuery,{searchContent:this.searchContent});
         }catch(err:any){
             throwIfAbortError(err);
             log.warn('server search notebook failed',err);
@@ -359,6 +361,19 @@ export class NotebookWorkspace extends JsxClassComponent<{
         }else{
             this.setState({});
             this.runSearchSoon();
+        }
+    }
+
+    protected onSearchContentChange(value:boolean){
+        if(this.searchContent===value)return;
+        this.searchContent=value;
+        this.setState({});
+        if(this.searchQuery.trim().length>0){
+            if(this.searchTimer!=null){
+                clearTimeout(this.searchTimer);
+                this.searchTimer=null;
+            }
+            this.runSearchSoon(0);
         }
     }
 
@@ -748,12 +763,21 @@ export class NotebookWorkspace extends JsxClassComponent<{
                     <span style={{color:'#94a3b8',wordBreak:'break-all'}}>{this.currentDir}</span>
                 </div>
                 <div style={{display:'flex',flexDirection:'row',gap:'6px',alignItems:'center'}}>
-                    <input ref={this.searchInput} type="text" placeholder="Search current folder and subfolders (name and content)..."
+                    <input ref={this.searchInput} type="text"
+                        placeholder={this.searchContent?'Search current folder and subfolders (name and content)...'
+                            :'Search current folder and subfolders (name only)...'}
                         value={this.searchQuery}
                         style={{flexGrow:1,minWidth:this.narrowLayout?'0px':'240px',fontFamily:'monospace',padding:'3px 6px',
                             border:'1px solid #cbd5e1',borderRadius:'4px',outline:'none'}}
                         onInput={(ev)=>this.onSearchInput((ev.target as HTMLInputElement).value)}
                         onKeyDown={(ev)=>this.onSearchKeyDown(ev)}/>
+                    <label title="Also search file content. Uncheck to match file names only."
+                        style={{display:'flex',flexDirection:'row',alignItems:'center',gap:'4px',color:'#334155',
+                            cursor:'pointer',whiteSpace:'nowrap'}}>
+                        <input type="checkbox" checked={this.searchContent} style={{margin:0}}
+                            onChange={(ev)=>this.onSearchContentChange((ev.target as HTMLInputElement).checked)}/>
+                        <span>content</span>
+                    </label>
                     <span style={{color:'#64748b',minWidth:'110px',textAlign:'right'}}>
                         {this.searching?'searching...':(this.searchResults!=null
                             ?`${this.searchResults.length} matched`:`${this.items.length} items`)}
