@@ -19,7 +19,8 @@
                 "label": "partic2/TsJsCodeMirrorNotebook"
             },
             "dependencies": [
-                "partic2/codemirror2026"
+                "partic2/codemirror2026",
+                "partic2/packageManager2"
             ],
             "repositories": {
                 "partic2": [

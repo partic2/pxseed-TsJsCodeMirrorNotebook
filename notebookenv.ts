@@ -2,6 +2,7 @@ import { CodeContextEvent, LocalRunCodeContext, TaskLocalEnv } from "partic2/Cod
 import { GenerateRandomString, requirejs, WaitUntil } from "partic2/jsutils1/base";
 import { getTypescriptModuleTjs } from "partic2/packageManager/nodecompat";
 import { path } from "partic2/jsutils1/webutils";
+import { RpcSerializeMagicMark } from "partic2/pxprpcClient/registry";
 import { defaultTypescriptLanguageServiec } from "./serverSide";
 
 
@@ -16,6 +17,34 @@ export const NotebookInitStartupMarkerEnd='// ----partic2/TsJsCodeMirrorNotebook
 export const NotebookInitStartupScript=`${NotebookInitStartupMarkerStart}
 await (await import('${__name__}')).initNotebookCodeEnv(_ENV)
 ${NotebookInitStartupMarkerEnd}`;
+
+/** 为 _ENV.fs 增加在 web 侧打开 FileExplorer 的能力 */
+function installFsOpenFileExplorerWebui(_ENV:any){
+    let fs=_ENV?.fs;
+    if(fs==undefined || typeof fs.openFileExplorerWebui==='function')return;
+    fs.openFileExplorerWebui=async function(initPath?:string){  
+        let simple=this.simple;
+        if(simple==undefined){
+            throw new Error('No SimpleFileSystem available.');
+        }
+        if((simple as any)[RpcSerializeMagicMark]==undefined){
+            (simple as any)[RpcSerializeMagicMark]={};
+        }
+        let targetPath=initPath;
+        if(targetPath==undefined){
+            let codePath=this.codePath as string|undefined;
+            if(codePath!=undefined && codePath.length>0){
+                let normalized=codePath.replace(/\\/g,'/');
+                let lastSep=normalized.lastIndexOf('/');
+                targetPath=lastSep>0?normalized.substring(0,lastSep):(lastSep===0?'/':'');
+            }
+        }
+        //packageManager2 FileExplorer以空字符串表示根目录
+        if(targetPath==='/')targetPath='';
+        await _ENV.jsnotebook?.callFunctionInNotebookWebui('partic2/packageManager2/viewers/fileviewer','openFileExplorerWindow',
+            [{fs:simple,title:'File Explorer',initPath:targetPath}]);
+    };
+}
 
 /** 已覆盖 import2env 的函数，避免重复覆盖 */
 let import2envOverridden=new WeakSet<Function>();
@@ -170,6 +199,7 @@ interface __type__ENV_fs {
     codePath?: string;
     loadScript(path: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
     loadNotebook(path: __tsnb_DefaultSimpleFileSystemPath): Promise<any>;
+    openFileExplorerWebui(initPath?: __tsnb_DefaultSimpleFileSystemPath): Promise<void>;
 }
 
 interface __type__ENV_jsnotebook_notebookViewer {
@@ -204,6 +234,7 @@ declare let fs:__type__ENV_fs;
 `})
     }
     installImport2envOverride(_ENV);
+    installFsOpenFileExplorerWebui(_ENV);
     //目录级启动文件通过notebook的startupScript调用本函数时一并执行
     await loadNotebookStartup(_ENV,'./'+DirectoryStartupFileName);
 }
