@@ -1,10 +1,21 @@
 import { CodeContextEvent, LocalRunCodeContext, TaskLocalEnv } from "partic2/CodeRunner/CodeContext";
 import { GenerateRandomString, requirejs, WaitUntil } from "partic2/jsutils1/base";
 import { getTypescriptModuleTjs } from "partic2/packageManager/nodecompat";
+import { path } from "partic2/jsutils1/webutils";
 import { defaultTypescriptLanguageServiec } from "./serverSide";
 
 
 let __name__=requirejs.getLocalRequireModule(require);
+
+/** 目录级启动文件名: 位于notebook所在目录, 由initNotebookCodeEnv引入 */
+export const DirectoryStartupFileName='__nbstartup__.ijsnb';
+/** startupScript中TS notebook环境初始化代码的起止标识, 便于后续删改和检测是否已存在 */
+export const NotebookInitStartupMarkerStart='// ----partic2/TsJsCodeMirrorNotebook START----';
+export const NotebookInitStartupMarkerEnd='// ----partic2/TsJsCodeMirrorNotebook END ----';
+/** 新建notebook默认写入的startupScript: 初始化TS notebook环境(内部会执行目录级启动脚本) */
+export const NotebookInitStartupScript=`${NotebookInitStartupMarkerStart}
+await (await import('${__name__}')).initNotebookCodeEnv(_ENV)
+${NotebookInitStartupMarkerEnd}`;
 
 /** 已覆盖 import2env 的函数，避免重复覆盖 */
 let import2envOverridden=new WeakSet<Function>();
@@ -193,6 +204,8 @@ declare let fs:__type__ENV_fs;
 `})
     }
     installImport2envOverride(_ENV);
+    //目录级启动文件通过notebook的startupScript调用本函数时一并执行
+    await loadNotebookStartup(_ENV,'./'+DirectoryStartupFileName);
 }
 
 
@@ -215,4 +228,92 @@ export async function addNotebookEnvTypeDecl(arg:{_ENV?:any,uid?:string,decl:str
         await initNotebookCodeEnv(_ENV);
     }
     _ENV.jsnotebook[__name__].typeDecl.add(arg);
+}
+
+/** 统一路径分隔符, 用于路径解析与比较 */
+function normalizeNotebookStartupPath(p:string){
+    return p.replace(/\\/g,'/');
+}
+
+/** 判断是否是绝对路径(/开头、Windows盘符或UNC路径) */
+function isAbsoluteNotebookStartupPath(p:string){
+    return p.startsWith('/') || /^[A-Za-z]:\//.test(p) || p.startsWith('//');
+}
+
+/** 解析启动文件路径: 相对路径按当前notebook所在目录解析, 无法解析时返回null */
+function resolveNotebookStartupPath(_ENV:any,startupPath:string):string|null{
+    let normalized=normalizeNotebookStartupPath(startupPath);
+    if(isAbsoluteNotebookStartupPath(normalized))return normalized;
+    let codePath=_ENV?.fs?.codePath as string|undefined;
+    if(codePath==null || codePath.length===0)return null;
+    let normalizedCodePath=normalizeNotebookStartupPath(codePath);
+    let lastSep=normalizedCodePath.lastIndexOf('/');
+    let dir=lastSep>=0?normalizedCodePath.substring(0,lastSep):'';
+    return dir.length>0?path.join(dir,normalized):path.join('.',normalized);
+}
+
+/**
+ * 执行目录级启动文件(默认 __nbstartup__.ijsnb)中的所有cell。
+ * 由initNotebookCodeEnv(通过notebook的startupScript注入)调用, 路径相对当前notebook所在目录解析。
+ * 同一运行环境中同一文件(按路径+mtime)只执行一次; 启动文件不存在时静默跳过。
+ */
+export async function loadNotebookStartup(_ENV?:any,startupPath?:string):Promise<void>{
+    if(_ENV==undefined){
+        _ENV=TaskLocalEnv.get();
+    }
+    if(_ENV.jsnotebook?.[__name__]==undefined){
+        await initNotebookCodeEnv(_ENV);
+    }
+    let targetPath=resolveNotebookStartupPath(_ENV,startupPath??DirectoryStartupFileName);
+    if(targetPath==null)return;
+    let codePath=_ENV.fs?.codePath as string|undefined;
+    if(codePath!=null && normalizeNotebookStartupPath(codePath).toLowerCase()===targetPath.toLowerCase()){
+        //当前打开的就是启动文件自身, 避免递归执行
+        return;
+    }
+    let fs=_ENV.fs?.simple;
+    if(fs==null)return;
+    if(await fs.filetype(targetPath)!=='file')return;
+    let mtimeMs=0;
+    try{
+        let stat=await fs.stat(targetPath);
+        mtimeMs=stat.mtime instanceof Date?stat.mtime.getTime():new Date(stat.mtime).getTime();
+    }catch(err){}
+    let loadedKey=targetPath.toLowerCase();
+    let loadedRegistry=_ENV.__loadedNotebookStartup as Record<string,number>|undefined;
+    if(loadedRegistry==null){
+        loadedRegistry={};
+        _ENV.__loadedNotebookStartup=loadedRegistry;
+    }
+    if(loadedRegistry[loadedKey]===mtimeMs)return;
+    let rawData=await fs.readAll(targetPath);
+    if(rawData==null)return;
+    let cells=new Array<{cellInput?:string}>();
+    try{
+        let fileData=JSON.parse(new TextDecoder().decode(rawData));
+        let cellsData=fileData?.cells;
+        if(typeof cellsData==='string'){
+            cellsData=cellsData.length>0?JSON.parse(cellsData):null;
+        }
+        if(cellsData!=null && Array.isArray(cellsData.cellList)){
+            cells=cellsData.cellList;
+        }
+    }catch(err:any){
+        throw new Error(`Invalid notebook startup file "${targetPath}": ${err?.message??err}`);
+    }
+    let codeContext=_ENV.__codeContext as LocalRunCodeContext|undefined;
+    if(codeContext==null){
+        throw new Error(`No code context available for notebook startup file "${targetPath}"`);
+    }
+    for(let cellIndex=0;cellIndex<cells.length;cellIndex++){
+        let source=cells[cellIndex]?.cellInput;
+        if(typeof source!=='string' || source.trim().length===0)continue;
+        let {err}=await codeContext.runCode(source,'');
+        if(err!=null){
+            let message=`Notebook startup file "${targetPath}" cell #${cellIndex} failed: ${err}`;
+            try{_ENV.console?.error?.(message)}catch(e){}
+            throw new Error(message);
+        }
+    }
+    loadedRegistry[loadedKey]=mtimeMs;
 }

@@ -11,6 +11,7 @@ import { getSimpleFileSysteNormalizedWWWRoot } from 'partic2/CodeRunner/JsEnviro
 import { logger, requirejs, throwIfAbortError } from 'partic2/jsutils1/base';
 import { path } from 'partic2/jsutils1/webutils';
 import { CodeMirrorCellList } from './CodeCell';
+import { NotebookInitStartupMarkerStart, NotebookInitStartupScript } from './notebookenv';
 import { defaultServerFileSystem } from './webuiutils';
 
 let __name__=requirejs.getLocalRequireModule(require);
@@ -85,7 +86,12 @@ export class SimpleRepl extends JsxClassComponent<{
         let client=await getPersistentRegistered(name);
         if(client==null)throw new Error(`RPC client "${name}" not found`);
         let codeContext=new RemoteRunCodeContext(await client.ensureConnected());
-        let initOpt={codePath:this.currentPath,startupScript:fileData.startupScript,extra:fileData.extra};
+        //通过startupScript注入TS notebook环境初始化, 内部会执行目录级启动文件
+        let startupScript=fileData.startupScript??'';
+        if(!startupScript.includes(NotebookInitStartupMarkerStart) && !startupScript.includes('initNotebookCodeEnv')){
+            startupScript=NotebookInitStartupScript+(startupScript.length>0?'\n'+startupScript:'');
+        }
+        let initOpt={codePath:this.currentPath,startupScript,extra:fileData.extra};
         let {err}=await codeContext.runCode(
             `await (await import('partic2/JsNotebook/workerinit')).initNotebookCodeEnv(_ENV,${JSON.stringify(initOpt)});`,'');
         if(err!=null)log.warn('init notebook code env failed',err);

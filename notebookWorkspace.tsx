@@ -1,5 +1,5 @@
 import * as React from 'preact'
-import { logger, requirejs, throwIfAbortError } from 'partic2/jsutils1/base'
+import { GenerateRandomString, logger, requirejs, throwIfAbortError } from 'partic2/jsutils1/base'
 import { path } from 'partic2/jsutils1/webutils'
 import { Singleton } from 'partic2/CodeRunner/jsutils2'
 import { NewWindowHandle, NewWindowHandleLists, openNewWindow } from 'partic2/pComponentUi/workspace'
@@ -8,8 +8,10 @@ import { alert, confirm, prompt } from 'partic2/pComponentUi/window'
 import { easyCallRemoteJsonFunction, getPersistentRegistered, ServerHostRpcName, ServerHostWorker1Rpc, ServerHostWorker1RpcName } from 'partic2/pxprpcClient/registry'
 import { importRemoteModule } from 'partic2/pxprpcClient/pxseedremotefuncs'
 import { NotebookFileData } from 'partic2/JsNotebook/workerinit'
+import { newCodeCellListData } from 'partic2/CodeRunner/CodeContext'
 import { defaultServerFileSystem } from './webuiutils'
 import { CodeMirrorNotebook } from './CodeCell'
+import { DirectoryStartupFileName, NotebookInitStartupScript } from './notebookenv'
 import type { NotebookSearchResult, RunningNotebookInfo, SnippetPart } from './serverSide'
 
 let __name__=requirejs.getLocalRequireModule(require);
@@ -26,29 +28,50 @@ let openedNotebookWindows=new Map<string,NewWindowHandle>();
 /**
  * Notebook workspace: 用一个目录集中存放 .ijsnb 文件，并提供管理界面。
  *
- * 目录为 <wwwroot>/<module>/workspace。wwwroot 从服务端获取(而不是浏览器URL)，
+ * 目录默认为 <wwwroot>/<pkg>/../data/workspace。wwwroot 从服务端获取(而不是浏览器URL)，
  * 文件读写通过 defaultServerFileSystem(与 SimpleRepl 一致)。
+ * 也可以通过 openNotebookWorkspace 传入 workspaceDir/defaultStartupScript/sampleCode 定制。
  */
-let workspaceDirPromise:Promise<string>|null=null;
+let serverWWWRootPromise:Promise<string>|null=null;
 
-export async function getNotebookWorkspaceDir(){
-    if(workspaceDirPromise==null){
-        workspaceDirPromise=(async ()=>{
+async function getServerWWWRoot(){
+    if(serverWWWRootPromise==null){
+        serverWWWRootPromise=(async ()=>{
             let rpc=await getPersistentRegistered(ServerHostRpcName);
             if(rpc==null){
                 throw new Error('RPC client "'+ServerHostRpcName+'" not found');
             }
-            let wwwroot=await easyCallRemoteJsonFunction(await rpc.ensureConnected(),'partic2/jsutils1/webutils','getWWWRoot',[]) as string;
-            let dir=path.join(wwwroot,__name__,'..','data','workspace');
-            let fs=await defaultServerFileSystem.get();
-            await fs.mkdir(dir);
-            return dir;
+            return await easyCallRemoteJsonFunction(await rpc.ensureConnected(),'partic2/jsutils1/webutils','getWWWRoot',[]) as string;
         })();
-        workspaceDirPromise.catch(()=>{
-            workspaceDirPromise=null;
+        serverWWWRootPromise.catch(()=>{
+            serverWWWRootPromise=null;
         });
     }
-    return await workspaceDirPromise;
+    return await serverWWWRootPromise;
+}
+
+/** 判断是否是服务端绝对路径(以/开头、Windows盘符或UNC路径) */
+function isAbsoluteServerPath(p:string){
+    return p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\');
+}
+
+/** 解析notebook工作目录: 相对路径按wwwroot解析, 省略时使用默认目录, 并确保目录存在 */
+export async function resolveNotebookWorkspaceDir(workspaceDir?:string){
+    let dir:string;
+    if(workspaceDir==null || workspaceDir.length===0){
+        dir=path.join(await getServerWWWRoot(),__name__,'..','data','workspace');
+    }else if(isAbsoluteServerPath(workspaceDir)){
+        dir=workspaceDir;
+    }else{
+        dir=path.join(await getServerWWWRoot(),workspaceDir);
+    }
+    let fs=await defaultServerFileSystem.get();
+    await fs.mkdir(dir);
+    return dir;
+}
+
+export async function getNotebookWorkspaceDir(){
+    return await resolveNotebookWorkspaceDir();
 }
 
 export interface WorkspaceItem{
@@ -112,7 +135,13 @@ interface DisplayItem{
 
 export class NotebookWorkspace extends JsxClassComponent<{
     /** 指定工作目录，默认使用 getNotebookWorkspaceDir() */
-    workspaceDir?:string
+    workspaceDir?:string;
+    /** 首次打开时进入的子目录(需位于workspace内), 省略时进入根目录 */
+    initialDir?:string;
+    /** 新建notebook时写入的rpc名称 */
+    defaultRpc?:string;
+    /** 新建notebook时写入的startupScript; 省略时默认初始化TS notebook环境(内部执行同目录的 __nbstartup__.ijsnb) */
+    defaultStartupScript?:string;
 }>{
     workspaceDir:string='';
     /** 当前浏览的目录 */
@@ -200,9 +229,12 @@ export class NotebookWorkspace extends JsxClassComponent<{
         this.error=undefined;
         this.setState({});
         try{
-            let rootDir=this.props.workspaceDir??await getNotebookWorkspaceDir();
+            let rootDir=await resolveNotebookWorkspaceDir(this.props.workspaceDir);
             this.workspaceDir=rootDir;
-            if(this.currentDir.length===0)this.currentDir=rootDir;
+            if(this.currentDir.length===0){
+                let initialDir=this.props.initialDir;
+                this.currentDir=(initialDir!=null && isPathInsideRoot(rootDir,initialDir))?initialDir:rootDir;
+            }
             let fs=await defaultServerFileSystem.get();
             //当前目录可能已被删除或不在workspace内，回退到根目录
             if(!isPathInsideRoot(rootDir,this.currentDir) || await fs.filetype(this.currentDir)!=='dir'){
@@ -416,6 +448,15 @@ export class NotebookWorkspace extends JsxClassComponent<{
         }
     }
 
+    /** 切换到指定目录(需位于workspace内, 供已打开的共享workspace窗口导航) */
+    async navigateToDir(dirPath:string){
+        if(this.workspaceDir.length===0){
+            this.workspaceDir=await resolveNotebookWorkspaceDir(this.props.workspaceDir);
+        }
+        if(!isPathInsideRoot(this.workspaceDir,dirPath))return;
+        await this.enterDir(dirPath);
+    }
+
     /** 进入目录(同时清空搜索, 回到浏览模式) */
     protected async enterDir(dirPath:string){
         if(!isPathInsideRoot(this.workspaceDir,dirPath))return;
@@ -477,18 +518,8 @@ export class NotebookWorkspace extends JsxClassComponent<{
 
     async openNotebook(entry:{name:string,path:string},cellIndex?:number){
         try{
-            let rpc=await getPersistentRegistered(ServerHostWorker1RpcName);
-            if(rpc==null){
-                await alert('RPC client "'+ServerHostWorker1RpcName+'" not found.');
-                return;
-            }
-            let handle=await openNewWindow(<CodeMirrorNotebook contextRpc={rpc} notebookPath={entry.path} initialCellIndex={cellIndex}/>,
-                {title:'Notebook: '+entry.name,layoutHint:__name__+'.openNotebook'});
-            let key=normalizePathKey(entry.path);
-            openedNotebookWindows.set(key,handle);
-            handle.waitClose().then(()=>{
-                if(openedNotebookWindows.get(key)===handle)openedNotebookWindows.delete(key);
-            });
+            let handle=await openNotebookWindow(entry.path,{title:entry.name,initialCellIndex:cellIndex});
+            if(handle==null)return;
             this.setState({});
             this.refreshRunningNotebooks().catch((err)=>log.warn('refresh running notebook failed',err));
         }catch(err:any){
@@ -539,7 +570,10 @@ export class NotebookWorkspace extends JsxClassComponent<{
                 await alert('Notebook "'+name+'" already exists.');
                 return;
             }
-            await fs.writeAll(filePath,new NotebookFileData().dump());
+            let nbData=new NotebookFileData();
+            nbData.rpc=this.props.defaultRpc;
+            nbData.startupScript=this.props.defaultStartupScript??NotebookInitStartupScript;
+            await fs.writeAll(filePath,nbData.dump());
             await this.refresh();
             let entry=this.items.find(t1=>t1.type==='file' && t1.path===filePath);
             if(entry!=undefined)await this.openNotebook(entry);
@@ -669,6 +703,7 @@ export class NotebookWorkspace extends JsxClassComponent<{
     protected renderRow(item:DisplayItem,index:number){
         let selected=index===this.selectedIndex;
         let isDir=item.kind==='dir';
+        let isStartup=!isDir && item.name.toLowerCase()===DirectoryStartupFileName.toLowerCase();
         let relDirIndex=item.relPath.lastIndexOf('/');
         let relDir=relDirIndex>=0?item.relPath.substring(0,relDirIndex):'';
         let rowStyle:React.CSSProperties={
@@ -677,7 +712,9 @@ export class NotebookWorkspace extends JsxClassComponent<{
         };
         let typeBadge=isDir
             ?<span style={{fontSize:'11px',color:'#92400e',background:'#fef3c7',border:'1px solid #fcd34d',borderRadius:'3px',padding:'0 4px'}}>DIR</span>
-            :<span style={{fontSize:'11px',color:'#1e40af',background:'#dbeafe',border:'1px solid #93c5fd',borderRadius:'3px',padding:'0 4px'}}>NB</span>;
+            :isStartup
+                ?<span title="Directory startup notebook" style={{fontSize:'11px',color:'#6b21a8',background:'#f3e8ff',border:'1px solid #d8b4fe',borderRadius:'3px',padding:'0 4px'}}>STARTUP</span>
+                :<span style={{fontSize:'11px',color:'#1e40af',background:'#dbeafe',border:'1px solid #93c5fd',borderRadius:'3px',padding:'0 4px'}}>NB</span>;
         return <div key={item.path} style={rowStyle}
             onClick={()=>{this.selectedIndex=index;this.setState({});}}
             onDblClick={()=>isDir?this.enterDir(item.path):this.openNotebook(item,item.cellIndex)}>
@@ -845,17 +882,125 @@ export class NotebookWorkspace extends JsxClassComponent<{
     }
 }
 
-let openedWorkspaceWindow:NewWindowHandle|null=null;
-
-export async function openNotebookWorkspace():Promise<NewWindowHandle>{
-    if(openedWorkspaceWindow!=null){
-        await openedWorkspaceWindow.activate();
-        return openedWorkspaceWindow;
+/** 在新窗口中打开notebook文件, 返回窗口句柄 */
+export async function openNotebookWindow(notebookPath:string,opt?:{title?:string,initialCellIndex?:number}):Promise<NewWindowHandle|null>{
+    let rpc=await getPersistentRegistered(ServerHostWorker1RpcName);
+    if(rpc==null){
+        await alert('RPC client "'+ServerHostWorker1RpcName+'" not found.');
+        return null;
     }
-    let handle=await openNewWindow(<NotebookWorkspace/>,{title:'Notebook Workspace',layoutHint:__name__+'.workspace'});
-    openedWorkspaceWindow=handle;
+    let name=opt?.title??(notebookPath.split(/[\\/]/).filter(t1=>t1.length>0).pop()??notebookPath);
+    let handle=await openNewWindow(<CodeMirrorNotebook contextRpc={rpc} notebookPath={notebookPath} initialCellIndex={opt?.initialCellIndex}/>,
+        {title:'Notebook: '+name,layoutHint:__name__+'.openNotebook'});
+    let key=normalizePathKey(notebookPath);
+    openedNotebookWindows.set(key,handle);
     handle.waitClose().then(()=>{
-        if(openedWorkspaceWindow===handle)openedWorkspaceWindow=null;
+        if(openedNotebookWindows.get(key)===handle)openedNotebookWindows.delete(key);
     });
+    return handle;
+}
+
+export interface NotebookWorkspaceOptions{
+    /** 工作目录: 相对路径按wwwroot解析, 绝对路径直接使用; 省略时使用默认目录 */
+    workspaceDir?:string;
+    /** 共享workspace内的子目录(用于按模块/用途区分), startupCode与sampleCode创建在该子目录中 */
+    workspaceSubDir?:string;
+    /** 工作区窗口标题 */
+    title?:string;
+    /** 新建notebook时写入的rpc名称 */
+    defaultRpc?:string;
+    /** 新建notebook时写入的startupScript; 省略时默认初始化TS notebook环境(内部执行同目录的 __nbstartup__.ijsnb) */
+    defaultStartupScript?:string;
+    /** 目录级启动文件 __nbstartup__.ijsnb 的cell内容, 仅在文件不存在时创建 */
+    startupCode?:string[];
+    /** 工作目录内还没有notebook时创建的示例cell内容 */
+    sampleCode?:string[];
+    /** 示例notebook文件名, 默认sample.ijsnb */
+    sampleFileName?:string;
+    /** 创建示例notebook后是否自动打开, 默认true */
+    openSampleNotebook?:boolean;
+}
+
+/** 若提供了startupCode且目录内还没有 __nbstartup__.ijsnb, 则创建该目录级启动文件 */
+async function ensureStartupNotebook(workspaceDir:string,opt:NotebookWorkspaceOptions){
+    if(opt.startupCode==null || opt.startupCode.length===0)return;
+    let fs=await defaultServerFileSystem.get();
+    let filePath=path.join(workspaceDir,DirectoryStartupFileName);
+    if(await fs.filetype(filePath)==='file')return;
+    let nbData=new NotebookFileData();
+    nbData.rpc=opt.defaultRpc;
+    nbData.startupScript='';
+    let cellsData=newCodeCellListData.get()();
+    cellsData.cellList.push(...opt.startupCode.map(t1=>({
+        cellInput:t1,cellOutput:[null,null] as any,key:GenerateRandomString()
+    })));
+    nbData.cells=cellsData.saveTo();
+    await fs.writeAll(filePath,nbData.dump());
+}
+
+/** 若工作目录内还没有任何notebook且提供了sampleCode, 则创建示例notebook */
+async function ensureSampleNotebook(workspaceDir:string,opt:NotebookWorkspaceOptions):Promise<string|null>{
+    if(opt.sampleCode==null || opt.sampleCode.length===0)return null;
+    let fs=await defaultServerFileSystem.get();
+    let children=await fs.listdir(workspaceDir);
+    if(children.some(t1=>t1.type==='file' && t1.name.toLowerCase().endsWith('.ijsnb')
+        && t1.name.toLowerCase()!==DirectoryStartupFileName.toLowerCase()))return null;
+    let fileName=opt.sampleFileName??'sample.ijsnb';
+    if(!/\.ijsnb$/i.test(fileName))fileName+='.ijsnb';
+    let filePath=path.join(workspaceDir,fileName);
+    let nbData=new NotebookFileData();
+    nbData.rpc=opt.defaultRpc;
+    nbData.startupScript=opt.defaultStartupScript??NotebookInitStartupScript;
+    let cellsData=newCodeCellListData.get()();
+    cellsData.cellList.push(...opt.sampleCode.map(t1=>({
+        cellInput:t1,cellOutput:[null,null] as any,key:GenerateRandomString()
+    })));
+    nbData.cells=cellsData.saveTo();
+    await fs.writeAll(filePath,nbData.dump());
+    return filePath;
+}
+
+let openedWorkspaceWindows=new Map<string,{handle:NewWindowHandle,component:ReactRefEx<NotebookWorkspace>}>();
+
+export async function openNotebookWorkspace(opt?:NotebookWorkspaceOptions):Promise<NewWindowHandle>{
+    let workspaceDir=await resolveNotebookWorkspaceDir(opt?.workspaceDir);
+    let targetDir=workspaceDir;
+    let subDir=opt?.workspaceSubDir?.trim();
+    if(subDir!=null && subDir.length>0){
+        targetDir=path.join(workspaceDir,subDir.replace(/\\/g,'/'));
+        if(!isPathInsideRoot(workspaceDir,targetDir)){
+            throw new Error('workspaceSubDir must be inside workspace directory');
+        }
+        let fs=await defaultServerFileSystem.get();
+        await fs.mkdir(targetDir);
+    }
+    await ensureStartupNotebook(targetDir,opt??{});
+    let samplePath=await ensureSampleNotebook(targetDir,opt??{});
+    let key=normalizePathKey(workspaceDir);
+    let existing=openedWorkspaceWindows.get(key);
+    if(existing!=null){
+        await existing.handle.activate();
+        try{
+            await (await existing.component.waitValid()).navigateToDir(targetDir);
+        }catch(err){
+            log.warn('navigate shared workspace to sub dir failed',err);
+        }
+        if(samplePath!=null && opt?.openSampleNotebook!==false){
+            await openNotebookWindow(samplePath);
+        }
+        return existing.handle;
+    }
+    let componentRef=new ReactRefEx<NotebookWorkspace>();
+    let handle=await openNewWindow(
+        <NotebookWorkspace ref={componentRef} workspaceDir={workspaceDir} initialDir={targetDir}
+            defaultRpc={opt?.defaultRpc} defaultStartupScript={opt?.defaultStartupScript}/>,
+        {title:opt?.title??'Notebook Workspace',layoutHint:__name__+'.workspace'});
+    openedWorkspaceWindows.set(key,{handle,component:componentRef});
+    handle.waitClose().then(()=>{
+        if(openedWorkspaceWindows.get(key)?.handle===handle)openedWorkspaceWindows.delete(key);
+    });
+    if(samplePath!=null && opt?.openSampleNotebook!==false){
+        await openNotebookWindow(samplePath);
+    }
     return handle;
 }

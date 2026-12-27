@@ -857,7 +857,6 @@ export class CodeMirrorCellList<Props={}> extends DefaultCodeCellList<Props&{aut
         this.notebookControl?.executedImports.clear();
         codeContext.event.addEventListener(path.join(__name__,'../notebookenv')+'.declChange',this.onTypescriptDeclChange);
         codeContext.event.addEventListener('partic2/JsNotebook/notebook.NotebookViewer',this.__notebookViewerEventHandler);
-        await codeContext.callFunction({module:'partic2/TsJsCodeMirrorNotebook/notebookenv',name:'initNotebookCodeEnv'},[]);
         if(this.props.autoRunImport===true){
             await this.restoreAutoImports(codeContext);
         }
